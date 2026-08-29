@@ -42,6 +42,7 @@ import {
   shutdownEnclaveGithubCliProxy,
 } from '../enclave/github-gateway';
 import type { WrapperConfig } from '../types';
+import { setAwfDockerExecutable } from '../docker-host';
 import {
   assertGuardResultTrustBoundary,
   createGuardResultSinkFromEnvironment,
@@ -308,6 +309,9 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
     if (guardResultSink) {
       assertGuardResultTrustBoundary(config);
       guardResultReporter = new GuardResultReporter(config, guardResultSink);
+      if (guardResultReporter.trustedDockerExecutable) {
+        setAwfDockerExecutable(guardResultReporter.trustedDockerExecutable);
+      }
     }
   } catch (error) {
     await guardResultSink?.closeWithoutResult();

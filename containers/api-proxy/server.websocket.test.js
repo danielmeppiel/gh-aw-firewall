@@ -105,14 +105,15 @@ describe('proxyWebSocket', () => {
   // ── Network tunnel tests (module loaded with HTTPS_PROXY set) ─────────────
 
   describe('CONNECT tunnel and auth injection', () => {
-    let wsProxy;
+    let wsProxy, wsServer;
     let socket, connectReq, tunnel, tlsSocket;
 
     beforeAll(() => {
       // Re-require server with HTTPS_PROXY so proxyWebSocket uses the proxy URL.
       process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
       jest.resetModules();
-      wsProxy = require('./server').proxyWebSocket;
+      wsServer = require('./server');
+      wsProxy = wsServer.proxyWebSocket;
     });
 
     afterAll(() => {
@@ -124,6 +125,7 @@ describe('proxyWebSocket', () => {
       delete process.env.GITHUB_RUN_ID;
       delete process.env.GITHUB_RUN_ATTEMPT;
       require('./request-headers').resetCopilotInteractionIdForTests();
+      require('./guard-result-state').resetGuardResultStateForTests();
     });
 
     beforeEach(() => {
@@ -209,6 +211,42 @@ describe('proxyWebSocket', () => {
           resolve();
         }));
       });
+    });
+
+    it('records a genuine upstream WebSocket 403 as the terminal proxy event', () => {
+      jest.spyOn(http, 'request').mockReturnValue(connectReq);
+      jest.spyOn(tls, 'connect').mockReturnValue(tlsSocket);
+
+      setImmediate(() => {
+        connectReq.emit('connect', { statusCode: 200 }, tunnel);
+        setImmediate(() => {
+          tlsSocket.emit('secureConnect');
+          setImmediate(() => {
+            tlsSocket.emit('data', Buffer.from(
+              'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n',
+            ));
+          });
+        });
+      });
+
+      wsProxy(
+        makeUpgradeReq(),
+        socket,
+        Buffer.alloc(0),
+        'api.openai.com',
+        { 'Authorization': '******' },
+        'openai',
+      );
+
+      return new Promise(resolve => setTimeout(() => {
+        expect(wsServer.reflectEndpoints().guard_result.last_terminal_event)
+          .toEqual(expect.objectContaining({
+            kind: 'upstream_response',
+            status_code: 403,
+            provider: 'openai',
+          }));
+        resolve();
+      }, 20));
     });
 
     it('strips client-supplied auth headers before forwarding', () => {
@@ -406,6 +444,7 @@ describe('proxyWebSocket security guards', () => {
     resetPermissionDeniedGuardForTests();
     resetAiCreditsGuardForTests();
     resetMaxModelMultiplierGuardForTests();
+    require('./guard-result-state').resetGuardResultStateForTests();
     jest.restoreAllMocks();
   });
 
@@ -467,6 +506,12 @@ describe('proxyWebSocket security guards', () => {
     expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 403 Forbidden'));
     expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('"ai_credits_limit_exceeded"'));
     expect(socket.destroy).toHaveBeenCalled();
+    expect(require('./guard-result-state').getGuardResultReflectState().last_terminal_event)
+      .toEqual(expect.objectContaining({
+        kind: 'local_guard',
+        type: 'ai_credits_limit_exceeded',
+        status_code: 403,
+      }));
   });
 
   it('rejects an unknown WebSocket query model when AI-credit accounting is enabled', () => {

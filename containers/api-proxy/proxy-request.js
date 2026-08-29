@@ -79,6 +79,7 @@ const {
   buildModelPolicyError,
 } = require('./guards/model-policy-guard');
 const { enforceGuards } = require('./proxy-guards');
+const { recordUpstreamResponse } = require('./guard-result-state');
 
 // ── Optional token tracker (graceful degradation when not bundled) ────────────
 let trackTokenUsage;
@@ -171,6 +172,7 @@ const proxyWebSocket = createProxyWebSocket({
   getModelPolicyBlockState,
   buildModelPolicyError,
   trackWebSocketTokenUsage,
+  recordUpstreamResponse,
 });
 
 // ── Proxy helpers ─────────────────────────────────────────────────────────────

@@ -27,6 +27,13 @@ runtime socket, or a network Docker daemon to the agent, including
 `--enable-dind`. Such access would let the agent replace the authoritative
 API-proxy container and invalidate the trust boundary.
 
+Before the agent starts, AWF resolves `docker` from `PATH` to a canonical,
+root-owned, non-writable absolute executable outside every agent-writable host
+mount. Snapshot reads and post-cleanup verification use that frozen path with
+argument-array execution. A configured `--docker-host` must use the exact
+`unix:///absolute/path` grammar and its socket must be outside agent-writable
+mounts; TCP Docker endpoints are not accepted for this contract.
+
 AWF immediately transfers the output descriptor to a minimal AWF-owned writer
 process and closes its own copy. Docker and Compose children therefore cannot
 inherit the output descriptor. The writer launches no child processes. At the
@@ -34,18 +41,20 @@ end of the run it performs one synchronous write of at most 4096 bytes, verifies
 the complete byte count, closes the descriptor, and reports write failure to
 the wrapper. A partial write or `EPIPE` makes the AWF invocation fail.
 
-This shell example captures the dedicated stream without creating a
-filesystem-backed channel. Normal stdout is redirected to stderr only for the
-example so the command substitution receives the guard result alone:
+This shell example connects the dedicated stream to a caller-owned reader
+without creating a filesystem-backed channel. The reader receives the raw
+record, including its terminating newline, and must validate framing before
+using it:
 
 ```bash
+exec {guard_fd}> >(trusted-guard-result-reader)
 set +e
-guard_result="$(
-  AWF_GUARD_RESULT_FD=3 awf --enable-api-proxy --max-ai-credits 10 \
-    -- your-command 3>&1 1>&2
-)"
+AWF_GUARD_RESULT_FD="$guard_fd" \
+  awf --enable-api-proxy --max-ai-credits 10 -- your-command
 awf_status=$?
 set -e
+exec {guard_fd}>&-
+wait
 ```
 
 A caller should read at most one newline-terminated record and wait for EOF.
@@ -80,6 +89,11 @@ the record retains authentic proxy evidence and sets `cleanup.status` to
 `failed`; AWF still exits as a failure. An interrupted run may produce no
 record, which callers must treat as an ordinary failure rather than a guard
 authorization.
+
+After normal cleanup, AWF uses the frozen Docker executable to confirm the
+guarded proxy, agent, init, and Squid containers are absent. This prevents a
+writable earlier `PATH` entry from turning a no-op Docker shim into a successful
+cleanup result.
 
 ## Version 1 record
 

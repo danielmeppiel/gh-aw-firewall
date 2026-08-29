@@ -2,6 +2,7 @@ import { fastKillAgentContainer } from './container-lifecycle';
 import { containerLifecycleTestHelpers } from './container-lifecycle.test-utils';
 import { stopContainers } from './container-stop';
 import { AGENT_CONTAINER_NAME, SQUID_CONTAINER_NAME } from './constants';
+import { setAwfDockerExecutable } from './docker-host';
 
 // Mock execa module
 import { mockExecaFn } from './test-helpers/mock-execa.test-utils';
@@ -12,7 +13,12 @@ jest.mock('execa', () => require('./test-helpers/mock-execa.test-utils').execaMo
 describe('stopContainers', () => {
   const { getDir } = useTempDir();
 
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    setAwfDockerExecutable('docker');
+  });
+
+  afterEach(() => setAwfDockerExecutable('docker'));
 
   it('should skip stopping when keepContainers is true', async () => {
     await stopContainers(getDir(), true);
@@ -52,6 +58,26 @@ describe('stopContainers', () => {
 
     expect(mockExecaFn).toHaveBeenCalledWith(
       'docker',
+      ['compose', 'down', '-v', '-t', '1'],
+      expect.anything(),
+    );
+  });
+
+  it('uses the frozen absolute Docker executable for teardown', async () => {
+    setAwfDockerExecutable('/usr/bin/docker');
+    mockExecaFn.mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 } as any);
+
+    await stopContainers(getDir(), false);
+
+    expect(mockExecaFn).toHaveBeenNthCalledWith(
+      1,
+      '/usr/bin/docker',
+      expect.any(Array),
+      expect.anything(),
+    );
+    expect(mockExecaFn).toHaveBeenNthCalledWith(
+      2,
+      '/usr/bin/docker',
       ['compose', 'down', '-v', '-t', '1'],
       expect.anything(),
     );

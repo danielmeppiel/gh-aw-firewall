@@ -6,6 +6,7 @@ import { isLoopbackTcpDockerHostUri } from './option-parsers';
  * When undefined, AWF auto-selects the local socket (see getLocalDockerEnv).
  */
 let awfDockerHostOverride: string | undefined;
+let awfDockerExecutable = 'docker';
 
 /**
  * Sets the Docker host to use for AWF's own container operations.
@@ -22,6 +23,16 @@ let awfDockerHostOverride: string | undefined;
  */
 export function setAwfDockerHost(host: string | undefined): void {
   awfDockerHostOverride = host;
+}
+
+/** Pin the Docker CLI selected before untrusted agent execution begins. */
+export function setAwfDockerExecutable(executable: string): void {
+  awfDockerExecutable = executable;
+}
+
+/** Return the pinned Docker CLI, or the normal PATH-resolved command by default. */
+export function getAwfDockerExecutable(): string {
+  return awfDockerExecutable;
 }
 
 /**

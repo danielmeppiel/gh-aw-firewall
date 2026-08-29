@@ -1,6 +1,18 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
+import execa from 'execa';
+import {
+  AGENT_CONTAINER_NAME,
+  API_PROXY_CONTAINER_NAME,
+  IPTABLES_INIT_CONTAINER_NAME,
+  SQUID_CONTAINER_NAME,
+} from './constants';
+import { getLocalDockerEnv } from './docker-host';
+import { readEnvFile } from './github-env';
+import { getRealUserHome } from './host-identity';
 import type { WrapperConfig } from './types';
 import { GUARDED_PIPE_BUF_BYTES } from './guard-result-pipe-write';
 import { INTERNAL_GUARD_RESULT_WRITER_ARG } from './guard-result-writer';
@@ -154,6 +166,7 @@ export interface GuardResultLifecycle {
     agentExitCode?: number | null,
   ): Promise<void>;
   markCleanupFailed(): void;
+  verifyAfterCleanup(): Promise<void>;
   emitAfterCleanup(): Promise<void>;
 }
 
@@ -170,7 +183,12 @@ interface SinkDependencies extends FdValidationDependencies {
 
 interface ReporterDependencies {
   now: () => Date;
-  readProxyReflect: (workDir: string) => Promise<string>;
+  resolveDockerExecutable: (
+    config: WrapperConfig,
+    environment: NodeJS.ProcessEnv,
+  ) => string;
+  readProxyReflect: (workDir: string, dockerExecutable: string) => Promise<string>;
+  verifyContainersRemoved: (dockerExecutable: string) => Promise<boolean>;
 }
 
 const defaultSinkDependencies: SinkDependencies = {
@@ -226,6 +244,143 @@ function isPathAncestorOrSame(ancestor: string, target: string): boolean {
     || target.startsWith(`${normalized}/`);
 }
 
+interface DockerPathDependencies {
+  accessSync: (candidate: string, mode?: number) => void;
+  realpathSync: (candidate: string) => string;
+  statSync: (candidate: string) => Pick<fs.Stats, 'isFile' | 'uid' | 'mode'>;
+  getRealUserHome: () => string;
+  cwd: () => string;
+  tmpdir: () => string;
+}
+
+const defaultDockerPathDependencies: DockerPathDependencies = {
+  accessSync: (candidate, mode) => fs.accessSync(candidate, mode),
+  realpathSync: (candidate) => fs.realpathSync(candidate),
+  statSync: (candidate) => fs.statSync(candidate),
+  getRealUserHome,
+  cwd: process.cwd,
+  tmpdir: os.tmpdir,
+};
+
+export type GuardResultDockerHost =
+  | { kind: 'unix'; value: string; socketPath: string }
+  | { kind: 'tcp'; value: string; hostname: 'localhost' | '127.0.0.1'; port: number };
+
+export function parseGuardResultDockerHost(value: string): GuardResultDockerHost {
+  if (!value
+    || value.startsWith('-')
+    || /[\u0000-\u0020\u007f]/.test(value)
+    || value.includes('%')
+    || value.includes('\\')
+    || value.includes('?')
+    || value.includes('#')) {
+    throw new Error('Docker host contains an empty, option-like, encoded, whitespace, control, query, or fragment value');
+  }
+
+  const unixMatch = value.match(/^unix:\/\/(\/[^:]+)$/);
+  if (unixMatch) {
+    const socketPath = unixMatch[1];
+    if (path.posix.normalize(socketPath) !== socketPath
+      || socketPath.endsWith('/')) {
+      throw new Error('Docker unix socket path must be canonical');
+    }
+    return { kind: 'unix', value, socketPath };
+  }
+
+  const tcpMatch = value.match(/^tcp:\/\/(localhost|127\.0\.0\.1):([1-9][0-9]{0,4})$/);
+  if (tcpMatch) {
+    const port = Number(tcpMatch[2]);
+    if (port > 65535) {
+      throw new Error('Docker TCP port is outside the valid range');
+    }
+    return {
+      kind: 'tcp',
+      value,
+      hostname: tcpMatch[1] as 'localhost' | '127.0.0.1',
+      port,
+    };
+  }
+
+  throw new Error(
+    'Docker host must be unix:///absolute/path or tcp://localhost:PORT or tcp://127.0.0.1:PORT',
+  );
+}
+
+function canonicalizeForComparison(
+  candidate: string,
+  dependencies: DockerPathDependencies,
+): string {
+  try {
+    return dependencies.realpathSync(candidate);
+  } catch {
+    return path.resolve(candidate);
+  }
+}
+
+function buildAgentWritableRoots(
+  config: WrapperConfig,
+  environment: NodeJS.ProcessEnv,
+  dependencies: DockerPathDependencies,
+): string[] {
+  const roots = [
+    dependencies.tmpdir(),
+    config.workDir,
+    config.sessionStateDir,
+    environment.GITHUB_WORKSPACE || dependencies.cwd(),
+    dependencies.getRealUserHome(),
+  ].filter((entry): entry is string => Boolean(entry));
+
+  for (const mount of config.volumeMounts ?? []) {
+    const parts = mount.split(':');
+    const mode = parts[2] || 'rw';
+    if (mode !== 'ro' && parts[0]) {
+      roots.push(parts[0]);
+    }
+  }
+  return roots.map((root) => canonicalizeForComparison(root, dependencies));
+}
+
+export function resolveTrustedDockerExecutable(
+  config: WrapperConfig,
+  environment: NodeJS.ProcessEnv = process.env,
+  dependencies: DockerPathDependencies = defaultDockerPathDependencies,
+): string {
+  const searchPath = environment.PATH;
+  if (!searchPath) {
+    throw new Error('Invalid AWF guard-result configuration: PATH is empty; cannot resolve Docker safely');
+  }
+
+  const writableRoots = buildAgentWritableRoots(config, environment, dependencies);
+  for (const entry of searchPath.split(path.delimiter)) {
+    const directory = entry ? path.resolve(entry) : dependencies.cwd();
+    const candidate = path.join(directory, 'docker');
+    try {
+      dependencies.accessSync(candidate, fs.constants.X_OK);
+    } catch {
+      continue;
+    }
+
+    const executable = dependencies.realpathSync(candidate);
+    const stats = dependencies.statSync(executable);
+    if (!stats.isFile()) {
+      throw new Error(`Invalid AWF guard-result configuration: Docker executable is not a regular file: ${executable}`);
+    }
+    if (stats.uid !== 0 || (stats.mode & 0o022) !== 0) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: Docker executable must be root-owned and not group/world-writable: ${executable}`,
+      );
+    }
+    if (writableRoots.some((root) => isPathAncestorOrSame(root, executable))) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: Docker executable resolves inside an agent-writable path: ${executable}`,
+      );
+    }
+    return executable;
+  }
+
+  throw new Error('Invalid AWF guard-result configuration: no executable Docker CLI found on PATH');
+}
+
 /**
  * Reject configurations that give the untrusted agent control over the host
  * process namespace or the Docker daemon that owns the authoritative proxy.
@@ -242,10 +397,6 @@ export function assertGuardResultTrustBoundary(
 
   let envFileDockerHost: string | undefined;
   if (config.envFile) {
-    // Load only when the option is present so the core validator remains
-    // independent of unrelated CLI initialization and logging modules.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { readEnvFile } = require('./github-env') as typeof import('./github-env');
     envFileDockerHost = readEnvFile(config.envFile).DOCKER_HOST?.trim();
   }
   const agentDockerHost = config.additionalEnv?.DOCKER_HOST?.trim()
@@ -255,6 +406,44 @@ export function assertGuardResultTrustBoundary(
     throw new Error(
       'Invalid AWF guard-result configuration: DOCKER_HOST passthrough could give the agent control of the proxy container',
     );
+  }
+
+  if (config.awfDockerHost) {
+    let dockerHost: GuardResultDockerHost;
+    try {
+      dockerHost = parseGuardResultDockerHost(config.awfDockerHost);
+    } catch (error) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (dockerHost.kind === 'tcp') {
+      throw new Error(
+        'Invalid AWF guard-result configuration: a TCP Docker endpoint cannot be proven unreachable from the agent',
+      );
+    }
+
+    const socketPath = canonicalizeForComparison(
+      dockerHost.socketPath,
+      defaultDockerPathDependencies,
+    );
+    if (isPathAncestorOrSame('/proc', socketPath)) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: Docker socket resolves through host procfs: ${socketPath}`,
+      );
+    }
+    const writableRoots = buildAgentWritableRoots(
+      config,
+      environment,
+      defaultDockerPathDependencies,
+    );
+    if (writableRoots.some((root) => isPathAncestorOrSame(root, socketPath))) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: Docker socket is inside an agent-writable path: ${socketPath}`,
+      );
+    }
   }
 
   const protectedHostPaths = [
@@ -408,18 +597,12 @@ export function createGuardResultSinkFromEnvironment(
   return new AnonymousPipeGuardResultSink(Number(rawFd), dependencies);
 }
 
-export async function readApiProxyReflect(_workDir: string): Promise<string> {
-  const [
-    { default: execa },
-    { API_PROXY_CONTAINER_NAME },
-    { getLocalDockerEnv },
-  ] = await Promise.all([
-    import('execa'),
-    import('./constants'),
-    import('./docker-host'),
-  ]);
+export async function readApiProxyReflect(
+  _workDir: string,
+  dockerExecutable: string,
+): Promise<string> {
   const result = await execa(
-    'docker',
+    dockerExecutable,
     ['exec', API_PROXY_CONTAINER_NAME, 'node', '-e', REFLECT_SCRIPT],
     {
       env: getLocalDockerEnv(),
@@ -435,9 +618,33 @@ export async function readApiProxyReflect(_workDir: string): Promise<string> {
   return result.stdout;
 }
 
+async function verifyAwfContainersRemoved(
+  dockerExecutable: string,
+): Promise<boolean> {
+  const results = await Promise.all([
+    API_PROXY_CONTAINER_NAME,
+    AGENT_CONTAINER_NAME,
+    IPTABLES_INIT_CONTAINER_NAME,
+    SQUID_CONTAINER_NAME,
+  ].map((containerName) => execa(
+    dockerExecutable,
+    ['ps', '-aq', '--filter', `name=^/${containerName}$`],
+    {
+      env: getLocalDockerEnv(),
+      reject: false,
+      timeout: REFLECT_TIMEOUT_MS,
+    },
+  )));
+  return results.every(
+    (result) => result.exitCode === 0 && result.stdout.trim() === '',
+  );
+}
+
 const defaultReporterDependencies: ReporterDependencies = {
   now: () => new Date(),
+  resolveDockerExecutable: resolveTrustedDockerExecutable,
   readProxyReflect: readApiProxyReflect,
+  verifyContainersRemoved: verifyAwfContainersRemoved,
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -720,6 +927,8 @@ export class GuardResultReporter {
   private readonly expectedConfiguredMax: number | null;
   private readonly sink: GuardResultSink;
   private readonly dependencies: ReporterDependencies;
+  readonly trustedDockerExecutable: string | null;
+  private readonly keepContainers: boolean;
   private capture: CaptureResult | undefined;
   private capturedAt: string | null = null;
   private agentExitCode: number | null = null;
@@ -741,8 +950,12 @@ export class GuardResultReporter {
     };
     this.apiProxyEnabled = config.enableApiProxy === true;
     this.expectedConfiguredMax = config.maxAiCredits ?? null;
+    this.keepContainers = config.keepContainers === true;
     this.sink = sink;
     this.dependencies = dependencies;
+    this.trustedDockerExecutable = this.apiProxyEnabled
+      ? dependencies.resolveDockerExecutable(config, environment)
+      : null;
   }
 
   async captureBeforeCleanup(
@@ -758,7 +971,10 @@ export class GuardResultReporter {
       this.capture = { ok: false, reason: 'api_proxy_disabled' };
     } else {
       try {
-        const raw = await this.dependencies.readProxyReflect(workDir);
+        const raw = await this.dependencies.readProxyReflect(
+          workDir,
+          this.trustedDockerExecutable!,
+        );
         this.capture = parseCapture(
           raw,
           this.invocationId,
@@ -785,6 +1001,19 @@ export class GuardResultReporter {
 
   markCleanupFailed(): void {
     this.cleanupStatus = 'failed';
+  }
+
+  async verifyAfterCleanup(): Promise<void> {
+    if (!this.apiProxyEnabled || this.keepContainers || !this.trustedDockerExecutable) {
+      return;
+    }
+    const removed = await this.dependencies.verifyContainersRemoved(
+      this.trustedDockerExecutable,
+    );
+    if (!removed) {
+      this.markCleanupFailed();
+      throw new Error('AWF cleanup did not remove all guarded containers');
+    }
   }
 
   markWorkflowFailure(reason: GuardResultFailureReason = 'workflow_failure'): void {

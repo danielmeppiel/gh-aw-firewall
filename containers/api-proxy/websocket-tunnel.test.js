@@ -1,5 +1,9 @@
 const { EventEmitter } = require('events');
-const { createWebSocketTunnel, extractRequestModelFromUrl } = require('./websocket-tunnel');
+const {
+  createWebSocketTunnel,
+  extractRequestModelFromUrl,
+  observeWebSocketHandshake,
+} = require('./websocket-tunnel');
 
 function makeSocket() {
   const socket = new EventEmitter();
@@ -31,6 +35,7 @@ describe('websocket-tunnel', () => {
       sanitizeForLog: (v) => String(v || ''),
       shouldStripHeader: () => false,
       trackWebSocketTokenUsage: jest.fn(),
+      recordUpstreamResponse: jest.fn(),
     });
 
     openWebSocketTunnel({
@@ -47,5 +52,32 @@ describe('websocket-tunnel', () => {
 
     expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 502 Bad Gateway'));
     expect(socket.destroy).toHaveBeenCalled();
+  });
+
+  it('observes one split upstream WebSocket handshake status', () => {
+    const socket = makeSocket();
+    const onStatus = jest.fn();
+    observeWebSocketHandshake(socket, onStatus);
+
+    socket.emit('data', Buffer.from('HTTP/1.1 403 For'));
+    socket.emit('data', Buffer.from('bidden\r\nContent-Length: 0\r\n\r\n'));
+    socket.emit('data', Buffer.from('ignored'));
+
+    expect(onStatus).toHaveBeenCalledTimes(1);
+    expect(onStatus).toHaveBeenCalledWith(403);
+  });
+
+  it('ignores malformed and oversized handshake headers', () => {
+    const malformed = makeSocket();
+    const malformedStatus = jest.fn();
+    observeWebSocketHandshake(malformed, malformedStatus);
+    malformed.emit('data', Buffer.from('NOT HTTP\r\n\r\n'));
+    expect(malformedStatus).not.toHaveBeenCalled();
+
+    const oversized = makeSocket();
+    const oversizedStatus = jest.fn();
+    observeWebSocketHandshake(oversized, oversizedStatus);
+    oversized.emit('data', Buffer.alloc(17 * 1024, 0x61));
+    expect(oversizedStatus).not.toHaveBeenCalled();
   });
 });

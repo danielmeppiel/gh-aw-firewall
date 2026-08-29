@@ -6,6 +6,8 @@ import {
   createGuardResultSinkFromEnvironment,
   GUARD_RESULT_FD_ENV,
   GuardResultReporter,
+  parseGuardResultDockerHost,
+  resolveTrustedDockerExecutable,
   type GuardResultRecord,
   type GuardResultSink,
   validateAnonymousPipeFd,
@@ -87,6 +89,7 @@ interface ReflectOptions {
   effectiveMax?: number;
   terminal?: ReturnType<typeof localCreditEvent> | ReturnType<typeof upstreamEvent> | null;
   localEvent?: ReturnType<typeof localCreditEvent> | null;
+  lastAiCreditsEvent?: ReturnType<typeof localCreditEvent> | null;
   upstream403Event?: ReturnType<typeof upstreamEvent> | null;
 }
 
@@ -101,6 +104,9 @@ function reflectJson(options: ReflectOptions = {}): string {
       ? options.terminal as ReturnType<typeof upstreamEvent>
       : null
   );
+  const lastAiCreditsEvent = options.lastAiCreditsEvent === undefined
+    ? (localEvent?.type === 'ai_credits_limit_exceeded' ? localEvent : null)
+    : options.lastAiCreditsEvent;
   const configuredMax = options.configuredMax === undefined ? 1 : options.configuredMax;
   const effectiveMax = options.effectiveMax
     ?? Math.min(configuredMax ?? 10_000, 10_000);
@@ -129,9 +135,9 @@ function reflectJson(options: ReflectOptions = {}): string {
       last_terminal_event: options.terminal ?? null,
       local_guard_rejections: {
         count: localEvent ? 1 : 0,
-        by_type: localEvent ? { ai_credits_limit_exceeded: 1 } : {},
+        by_type: localEvent ? { [localEvent.type]: 1 } : {},
         last: localEvent,
-        last_ai_credits_limit_exceeded: localEvent,
+        last_ai_credits_limit_exceeded: lastAiCreditsEvent,
       },
       upstream_http_403: {
         count: upstream403Event ? 1 : 0,
@@ -164,7 +170,9 @@ function reporter(
     environment,
     {
       now: () => NOW,
+      resolveDockerExecutable: () => '/usr/bin/docker',
       readProxyReflect: async () => rawReflect,
+      verifyContainersRemoved: async () => true,
     },
   );
 }
@@ -221,6 +229,42 @@ describe('GuardResultReporter', () => {
     }));
   });
 
+  it('classifies the absolute hard-cap guard without a configured maximum', async () => {
+    const hardCapEvent = {
+      ...localCreditEvent(1, 10_000),
+      max_ai_credits: 10_000,
+      hard_cap: true,
+    };
+    const sink = new MemorySink();
+    const instance = reporter(
+      sink,
+      reflectJson({
+        terminal: hardCapEvent,
+        localEvent: hardCapEvent,
+        total: 10_000,
+        configuredMax: null,
+        effectiveMax: 10_000,
+      }),
+      { maxAiCredits: undefined },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'local_guard_rejection',
+      reason: 'ai_credits_limit_exceeded',
+      ai_credits: expect.objectContaining({
+        configured_max: null,
+        effective_max: 10_000,
+        hard_cap: 10_000,
+      }),
+      terminal_event: expect.objectContaining({
+        hard_cap: true,
+      }),
+    }));
+  });
+
   it('does not authorize a reserved exit or forged mounted-file content', async () => {
     const sink = new MemorySink();
     const instance = reporter(sink, reflectJson({ total: 0.2 }));
@@ -235,6 +279,28 @@ describe('GuardResultReporter', () => {
       terminal_event: null,
     }));
     expect(JSON.stringify(sink.records[0])).not.toContain('agent-forged-guard');
+  });
+
+  it('reports a terminal non-credit local guard as indeterminate', async () => {
+    const otherGuard = {
+      ...localCreditEvent(),
+      type: 'max_cache_misses_exceeded',
+    };
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson({
+      terminal: otherGuard,
+      localEvent: otherGuard,
+      lastAiCreditsEvent: null,
+      total: 0.25,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'other_local_guard',
+    }));
   });
 
   it('fails closed when the threshold is reached without a terminal guard decision', async () => {
@@ -298,6 +364,20 @@ describe('GuardResultReporter', () => {
     }));
   });
 
+  it('reports post-agent reflect unavailability separately from startup failure', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, Promise.reject(new Error('reflect closed')));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'proxy_reflect_unavailable',
+      agent_exit_code: 1,
+    }));
+  });
+
   it('retains authentic evidence while marking cleanup failure', async () => {
     const sink = new MemorySink();
     const terminalGuard = localCreditEvent();
@@ -313,6 +393,36 @@ describe('GuardResultReporter', () => {
     expect(sink.records[0]).toEqual(expect.objectContaining({
       classification: 'local_guard_rejection',
       reason: 'ai_credits_limit_exceeded',
+      cleanup: { status: 'failed' },
+    }));
+  });
+
+  it('marks cleanup failed when pinned-Docker verification finds residue', async () => {
+    const sink = new MemorySink();
+    const terminalGuard = localCreditEvent();
+    const instance = new GuardResultReporter(
+      config(),
+      sink,
+      {},
+      {
+        now: () => NOW,
+        resolveDockerExecutable: () => '/usr/bin/docker',
+        readProxyReflect: async () => reflectJson({
+          terminal: terminalGuard,
+          localEvent: terminalGuard,
+        }),
+        verifyContainersRemoved: async () => false,
+      },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await expect(instance.verifyAfterCleanup()).rejects.toThrow(
+      'cleanup did not remove all guarded containers',
+    );
+    await instance.emitFailure();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'local_guard_rejection',
       cleanup: { status: 'failed' },
     }));
   });
@@ -413,6 +523,28 @@ describe('anonymous guard-result FD validation', () => {
     expect(environment[GUARD_RESULT_FD_ENV]).toBeUndefined();
   });
 
+  it.each([0, 1, 2])('rejects reserved standard descriptor %d', (fd) => {
+    expect(() => validateAnonymousPipeFd(fd)).toThrow(
+      'descriptor number of 3 or greater',
+    );
+  });
+
+  it('rejects a closed descriptor and unavailable procfs', () => {
+    expect(() => validateAnonymousPipeFd(9, {
+      fstatSync: () => {
+        throw new Error('EBADF');
+      },
+      readlinkSync: jest.fn(),
+    })).toThrow('descriptor is not open');
+
+    expect(() => validateAnonymousPipeFd(9, {
+      fstatSync: () => ({ isFIFO: () => true }),
+      readlinkSync: () => {
+        throw new Error('ENOENT');
+      },
+    })).toThrow('requires Linux /proc');
+  });
+
   describe('guard-result trust boundary', () => {
     it('rejects Docker daemon access by flag, network endpoint, or custom socket mount', () => {
       expect(() => assertGuardResultTrustBoundary(config({ enableDind: true }), {}))
@@ -454,6 +586,127 @@ describe('anonymous guard-result FD validation', () => {
           `${process.cwd()}:/workspace:rw`,
         ],
       }), {})).not.toThrow();
+    });
+
+    it.each([
+      ['unix:///var/run/docker.sock', { kind: 'unix', socketPath: '/var/run/docker.sock' }],
+      ['unix:///run/user/1000/docker.sock', { kind: 'unix', socketPath: '/run/user/1000/docker.sock' }],
+      ['tcp://localhost:2375', { kind: 'tcp', hostname: 'localhost', port: 2375 }],
+      ['tcp://127.0.0.1:2376', { kind: 'tcp', hostname: '127.0.0.1', port: 2376 }],
+    ])('accepts exact supported Docker endpoint grammar: %s', (value, expected) => {
+      expect(parseGuardResultDockerHost(value)).toEqual(expect.objectContaining(expected));
+    });
+
+    it.each([
+      '',
+      '--host=unix:///var/run/docker.sock',
+      ' unix:///var/run/docker.sock',
+      'unix:///var/run/docker.sock\n',
+      'unix:///tmp/%64ocker.sock',
+      'unix:///tmp\\docker.sock',
+      'unix:///var/run/../run/docker.sock',
+      'unix://relative/docker.sock',
+      'unix:///var/run/docker.sock?x=1',
+      'tcp://localhost:0',
+      'tcp://localhost:65536',
+      'tcp://localhost:2375/',
+      'tcp://user@localhost:2375',
+      'tcp://[::1]:2375',
+      'ssh://localhost',
+    ])('rejects ambiguous or unsupported Docker endpoint %j', (value) => {
+      expect(() => parseGuardResultDockerHost(value)).toThrow();
+    });
+
+    it('rejects an AWF Docker socket under agent-visible tmp and all TCP endpoints', () => {
+      expect(() => assertGuardResultTrustBoundary(config({
+        awfDockerHost: 'unix:///tmp/awf-daemon.sock',
+      }), {})).toThrow('agent-writable path');
+      expect(() => assertGuardResultTrustBoundary(config({
+        awfDockerHost: 'tcp://localhost:2375',
+      }), {})).toThrow('cannot be proven unreachable');
+    });
+  });
+
+  describe('trusted Docker executable resolution', () => {
+    function dockerStats() {
+      return {
+        isFile: () => true,
+        uid: 0,
+        mode: 0o100755,
+      } as fs.Stats;
+    }
+
+    it('freezes the canonical absolute executable and skips missing PATH entries', () => {
+      const executable = resolveTrustedDockerExecutable(
+        config({ workDir: '/secure/work' }),
+        { PATH: '/missing:/usr/bin', GITHUB_WORKSPACE: '/workspace' },
+        {
+          accessSync: (candidate) => {
+            if (candidate !== '/usr/bin/docker') throw new Error('missing');
+          },
+          realpathSync: (candidate) => candidate,
+          statSync: () => dockerStats(),
+          getRealUserHome: () => '/home/runner',
+          cwd: () => '/workspace',
+          tmpdir: () => '/tmp',
+        },
+      );
+
+      expect(executable).toBe('/usr/bin/docker');
+    });
+
+    it('rejects malicious PATH precedence inside an agent-writable workspace', () => {
+      expect(() => resolveTrustedDockerExecutable(
+        config({ workDir: '/tmp/awf-work' }),
+        { PATH: '/workspace/bin:/usr/bin', GITHUB_WORKSPACE: '/workspace' },
+        {
+          accessSync: jest.fn(),
+          realpathSync: (candidate) => candidate,
+          statSync: () => dockerStats(),
+          getRealUserHome: () => '/home/runner',
+          cwd: () => '/workspace',
+          tmpdir: () => '/tmp',
+        },
+      )).toThrow('agent-writable path');
+    });
+
+    it('spawns the canonical target rather than a replaceable PATH symlink', () => {
+      const executable = resolveTrustedDockerExecutable(
+        config({ workDir: '/tmp/awf-work' }),
+        { PATH: '/opt/tools:/usr/bin', GITHUB_WORKSPACE: '/workspace' },
+        {
+          accessSync: jest.fn(),
+          realpathSync: (candidate) => (
+            candidate === '/opt/tools/docker' ? '/usr/bin/docker' : candidate
+          ),
+          statSync: () => dockerStats(),
+          getRealUserHome: () => '/home/runner',
+          cwd: () => '/workspace',
+          tmpdir: () => '/tmp',
+        },
+      );
+
+      expect(executable).toBe('/usr/bin/docker');
+    });
+
+    it('rejects non-root-owned or writable Docker binaries', () => {
+      for (const stats of [
+        { ...dockerStats(), uid: 1000 },
+        { ...dockerStats(), mode: 0o100775 },
+      ]) {
+        expect(() => resolveTrustedDockerExecutable(
+          config({ workDir: '/tmp/awf-work' }),
+          { PATH: '/usr/bin', GITHUB_WORKSPACE: '/workspace' },
+          {
+            accessSync: jest.fn(),
+            realpathSync: (candidate) => candidate,
+            statSync: () => stats,
+            getRealUserHome: () => '/home/runner',
+            cwd: () => '/workspace',
+            tmpdir: () => '/tmp',
+          },
+        )).toThrow('root-owned and not group/world-writable');
+      }
     });
   });
 

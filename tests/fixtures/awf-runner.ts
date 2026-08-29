@@ -215,9 +215,10 @@ export class AwfRunner {
       if (options.captureGuardResult) {
         const wrapper = [
           'set +e',
-          'guard_result="$(AWF_GUARD_RESULT_FD=3 "$@" 3>&1 1>&2)"',
+          'exec 4>&1',
+          'AWF_GUARD_RESULT_FD=3 "$@" 3> >(cat >&4) 1>&2',
           'status=$?',
-          'if [ -n "$guard_result" ]; then printf "%s\\n" "$guard_result"; fi',
+          'wait',
           'exit "$status"',
         ].join('\n');
         result = await execa(

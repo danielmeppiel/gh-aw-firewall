@@ -17,6 +17,44 @@ function extractRequestModelFromUrl(url) {
   }
 }
 
+const MAX_WEBSOCKET_HANDSHAKE_BYTES = 16 * 1024;
+
+function observeWebSocketHandshake(socket, onStatus) {
+  let buffered = Buffer.alloc(0);
+  let done = false;
+
+  function finish(statusCode) {
+    if (done) return;
+    done = true;
+    socket.removeListener('data', onData);
+    socket.removeListener('close', onClose);
+    socket.removeListener('error', onClose);
+    if (statusCode !== null) onStatus(statusCode);
+  }
+
+  function onData(chunk) {
+    buffered = Buffer.concat([buffered, Buffer.from(chunk)]);
+    if (buffered.length > MAX_WEBSOCKET_HANDSHAKE_BYTES) {
+      finish(null);
+      return;
+    }
+    const headerEnd = buffered.indexOf('\r\n\r\n');
+    if (headerEnd === -1) return;
+    const statusLineEnd = buffered.indexOf('\r\n');
+    const statusLine = buffered.subarray(0, statusLineEnd).toString('ascii');
+    const match = statusLine.match(/^HTTP\/1\.[01] ([1-5][0-9]{2})(?: |$)/);
+    finish(match ? Number(match[1]) : null);
+  }
+
+  function onClose() {
+    finish(null);
+  }
+
+  socket.on('data', onData);
+  socket.once('close', onClose);
+  socket.once('error', onClose);
+}
+
 function createProxyErrorResponder({
   metrics,
   logRequest,
@@ -69,6 +107,7 @@ function createWebSocketTunnel({
   sanitizeForLog,
   shouldStripHeader,
   trackWebSocketTokenUsage,
+  recordUpstreamResponse,
 }) {
   return function openWebSocketTunnel({
     req,
@@ -154,6 +193,9 @@ function createWebSocketTunnel({
           onSocketsReady(socket, tlsSocket);
         }
 
+        observeWebSocketHandshake(tlsSocket, (statusCode) => {
+          recordUpstreamResponse({ requestId, provider, statusCode });
+        });
         tlsSocket.pipe(socket);
         socket.pipe(tlsSocket);
 
@@ -188,4 +230,5 @@ function createWebSocketTunnel({
 module.exports = {
   createWebSocketTunnel,
   extractRequestModelFromUrl,
+  observeWebSocketHandshake,
 };

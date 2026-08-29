@@ -346,7 +346,7 @@ jobs:
         run: |
           echo "=== Running API proxy tests ==="
           npm run test:integration -- \
-            --testPathPatterns="api-proxy" \
+            --testPathPatterns="api-proxy(?!-guard-result)" \
             --verbose
         env:
           JEST_TIMEOUT: 180000

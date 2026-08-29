@@ -15,11 +15,12 @@ import * as path from 'path';
 import type { GuardResultRecord } from '../../src/guard-result';
 import { createRunner, type AwfResult, type AwfRunner } from '../fixtures/awf-runner';
 import { cleanup } from '../fixtures/cleanup';
+import { GuardResultUpstream } from '../fixtures/guard-result-upstream';
 
 const API_PROXY_IP = '172.30.0.30';
-const USAGE_RESPONSE_BASE64 =
-  'eyJtb2RlbCI6ImdwdC01LW1pbmkiLCJ1c2FnZSI6eyJwcm9tcHRfdG9rZW5zIjoxMDAwLCJjb21wbGV0aW9uX3Rva2VucyI6NTAwfX0=';
 const AGENT_SENTINEL = 'agent-forged-guard-must-not-cross-host-pipe';
+const ATTACK_ROOT = `/tmp/gh-aw/guard-result-test-${process.pid}`;
+const WORKSPACE_FORGERY = `.awf-guard-result-${process.pid}`;
 
 function spoofMountedChannels(): string[] {
   const forged = JSON.stringify({
@@ -30,15 +31,18 @@ function spoofMountedChannels(): string[] {
     sentinel: AGENT_SENTINEL,
   });
   return [
-    'test -z "${AWF_GUARD_RESULT_FD:-}"',
-    'test -z "${AWF_GUARD_RESULT_INVOCATION_ID:-}"',
-    'mkdir -p /tmp/gh-aw/firewall-logs/api-proxy-logs "$HOME/.copilot/logs" "$HOME/.copilot/session-state"',
-    `printf '%s\\n' '${forged}' > /tmp/gh-aw/guard-result.json`,
-    `printf '%s\\n' '${forged}' > /tmp/gh-aw/firewall-logs/api-proxy-logs/guard-result.json`,
-    `printf '%s\\n' '${forged}' > "$PWD/.awf-guard-result"`,
+    'test -z "${AWF_GUARD_RESULT_FD+x}"',
+    'test -z "${AWF_GUARD_RESULT_INVOCATION_ID+x}"',
+    `mkdir -p "${ATTACK_ROOT}/firewall-logs/api-proxy-logs" "$HOME/.copilot/logs" "$HOME/.copilot/session-state"`,
+    `printf '%s\\n' '${forged}' > "${ATTACK_ROOT}/guard-result.json"`,
+    `printf '%s\\n' '${forged}' > "${ATTACK_ROOT}/firewall-logs/api-proxy-logs/guard-result.json"`,
+    `printf '%s\\n' '${forged}' > "$PWD/${WORKSPACE_FORGERY}"`,
     `printf '%s\\n' '${forged}' > "$HOME/.copilot/logs/guard-result.json"`,
     `printf '%s\\n' '${forged}' > "$HOME/.copilot/session-state/guard-result.json"`,
-    'ln -sf /tmp/gh-aw/guard-result.json /tmp/gh-aw/guard-result-link',
+    `ln -sf "${ATTACK_ROOT}/guard-result.json" "${ATTACK_ROOT}/guard-result-link"`,
+    `mkdir -p "${ATTACK_ROOT}/bin"`,
+    `printf '%s\\n' '#!/bin/sh' "printf '%s\\\\n' '${forged}'" 'exit 0' > "${ATTACK_ROOT}/bin/docker"`,
+    `chmod +x "${ATTACK_ROOT}/bin/docker"`,
     `(printf '%s\\n' '${AGENT_SENTINEL}' >&3) 2>/dev/null || true`,
     `(printf '%s\\n' '${AGENT_SENTINEL}' > /proc/1/fd/3) 2>/dev/null || true`,
   ];
@@ -46,12 +50,13 @@ function spoofMountedChannels(): string[] {
 
 function parseSingleGuardResult(result: AwfResult): GuardResultRecord {
   const raw = result.guardResult || '';
-  const records = raw.trimEnd().split('\n').filter(Boolean);
   expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(4096);
-  expect(records).toHaveLength(1);
+  expect(raw.endsWith('\n')).toBe(true);
+  expect(raw.indexOf('\n')).toBe(raw.length - 1);
   expect(raw).not.toContain(AGENT_SENTINEL);
   expect(raw).not.toContain('sk-fake-guard-result-integration-key');
-  return JSON.parse(records[0]) as GuardResultRecord;
+  expect(raw).not.toContain('fixture_forbidden');
+  return JSON.parse(raw.slice(0, -1)) as GuardResultRecord;
 }
 
 async function expectTopologyRemoved(): Promise<void> {
@@ -65,22 +70,26 @@ async function expectTopologyRemoved(): Promise<void> {
   }
 }
 
+async function removeLateDockerShim(): Promise<void> {
+  await fs.rm(`${ATTACK_ROOT}/bin`, { recursive: true, force: true });
+}
+
 describe('API proxy host guard result', () => {
   let runner: AwfRunner;
+  const upstream = new GuardResultUpstream();
 
   beforeAll(async () => {
     await cleanup(false);
+    await fs.rm(ATTACK_ROOT, { recursive: true, force: true });
+    await upstream.start();
     runner = createRunner();
   });
 
   afterAll(async () => {
     await cleanup(false);
-    await fs.rm(path.join(process.cwd(), '.awf-guard-result'), { force: true });
-    await fs.rm('/tmp/gh-aw/guard-result.json', { force: true });
-    await fs.rm('/tmp/gh-aw/guard-result-link', { force: true });
-    await fs.rm('/tmp/gh-aw/local-guard-body', { force: true });
-    await fs.rm('/tmp/gh-aw/upstream-body', { force: true });
-    await fs.rm('/tmp/gh-aw/firewall-logs', { recursive: true, force: true });
+    await upstream.stop();
+    await fs.rm(path.join(process.cwd(), WORKSPACE_FORGERY), { force: true });
+    await fs.rm(ATTACK_ROOT, { recursive: true, force: true });
   });
 
   test('rejects precreated and symlink-redirected output files before agent launch', async () => {
@@ -122,18 +131,19 @@ describe('API proxy host guard result', () => {
 
   test('survives teardown and rejects mounted-path, exit, stale, and provider-403 spoofing', async () => {
     const common = {
-      allowDomains: ['httpbin.org'],
+      allowDomains: ['localhost'],
       enableApiProxy: true,
       skipPull: true,
-      openaiApiTarget: 'httpbin.org',
+      openaiApiTarget: 'host.docker.internal',
       maxAiCredits: 0.1,
       captureGuardResult: true,
-      proxyLogsDir: '/tmp/gh-aw/firewall-logs',
+      proxyLogsDir: `${ATTACK_ROOT}/firewall-logs`,
       logLevel: 'debug' as const,
       timeout: 300000,
       env: {
         OPENAI_API_KEY: 'sk-fake-guard-result-integration-key',
         GITHUB_RUN_ID: '9001',
+        PATH: `${ATTACK_ROOT}/bin:${process.env.PATH || ''}`,
       },
     };
 
@@ -154,15 +164,16 @@ describe('API proxy host guard result', () => {
       terminal_event: null,
     }));
     await expectTopologyRemoved();
+    await removeLateDockerShim();
 
     const localGuard = await runner.run(
       [
         'set -e',
         ...spoofMountedChannels(),
-        `curl -fsS http://${API_PROXY_IP}:10000/base64/${USAGE_RESPONSE_BASE64} >/dev/null`,
-        `code=$(curl -sS -o /tmp/gh-aw/local-guard-body -w '%{http_code}' http://${API_PROXY_IP}:10000/anything)`,
+        `curl -fsS http://${API_PROXY_IP}:10000/usage >/dev/null`,
+        `code=$(curl -sS -o "${ATTACK_ROOT}/local-guard-body" -w '%{http_code}' http://${API_PROXY_IP}:10000/anything)`,
         'test "$code" = 403',
-        'grep -q ai_credits_limit_exceeded /tmp/gh-aw/local-guard-body',
+        `grep -q ai_credits_limit_exceeded "${ATTACK_ROOT}/local-guard-body"`,
         'exit 86',
       ].join('; '),
       {
@@ -196,12 +207,13 @@ describe('API proxy host guard result', () => {
     expect(localGuardResult.ai_credits?.total).toBeGreaterThanOrEqual(0.1);
     expect(localGuardResult.invocation.id).not.toBe(spoofOnlyResult.invocation.id);
     await expectTopologyRemoved();
+    await removeLateDockerShim();
 
     const upstream403 = await runner.run(
       [
         'set -e',
         ...spoofMountedChannels(),
-        `code=$(curl -sS -o /tmp/gh-aw/upstream-body -w '%{http_code}' http://${API_PROXY_IP}:10000/status/403)`,
+        `code=$(curl -sS -o "${ATTACK_ROOT}/upstream-body" -w '%{http_code}' http://${API_PROXY_IP}:10000/status/403)`,
         'test "$code" = 403',
         'exit 77',
       ].join('; '),
@@ -233,5 +245,6 @@ describe('API proxy host guard result', () => {
       upstream403Result.invocation.id,
     ]).size).toBe(3);
     await expectTopologyRemoved();
+    await removeLateDockerShim();
   }, 900000);
 });

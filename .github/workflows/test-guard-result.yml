@@ -5,10 +5,15 @@ on:
     branches: [main]
   push:
     branches: [main]
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: guard-result-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   guard-result:
@@ -64,10 +69,6 @@ jobs:
         env:
           JEST_TIMEOUT: 900000
 
-      - name: Post-test cleanup
-        if: always()
-        run: ./scripts/ci/cleanup.sh || true
-
       - name: Collect failure diagnostics
         if: failure()
         run: |
@@ -76,3 +77,9 @@ jobs:
           docker logs awf-api-proxy 2>&1 || true
           docker logs awf-agent 2>&1 || true
           find /tmp -maxdepth 2 -type d -name 'awf-*' -print 2>/dev/null || true
+
+      - name: Post-test cleanup
+        if: always()
+        run: |
+          ./scripts/ci/cleanup.sh || true
+          docker rm -f awf-guard-result-upstream 2>/dev/null || true

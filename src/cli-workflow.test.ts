@@ -218,6 +218,9 @@ describe('runMainWorkflow', () => {
           callOrder.push('captureGuardResult');
         }),
         markCleanupFailed: jest.fn(),
+        verifyAfterCleanup: jest.fn().mockImplementation(async () => {
+          callOrder.push('verifyCleanup');
+        }),
         emitAfterCleanup: jest.fn().mockImplementation(async () => {
           callOrder.push('emitGuardResult');
         }),
@@ -235,6 +238,7 @@ describe('runMainWorkflow', () => {
       'runAgentCommand',
       'captureGuardResult',
       'performCleanup',
+      'verifyCleanup',
       'emitGuardResult',
     ]);
     expect(workflowOptions.guardResultReporter?.captureBeforeCleanup)
@@ -246,6 +250,7 @@ describe('runMainWorkflow', () => {
     const guardResultReporter = {
       captureBeforeCleanup: jest.fn().mockResolvedValue(undefined),
       markCleanupFailed: jest.fn(),
+      verifyAfterCleanup: jest.fn(),
       emitAfterCleanup: jest.fn(),
     };
 
@@ -262,6 +267,31 @@ describe('runMainWorkflow', () => {
 
     expect(guardResultReporter.captureBeforeCleanup)
       .toHaveBeenCalledWith(baseConfig.workDir, 'post_agent', 1);
+    expect(guardResultReporter.markCleanupFailed).toHaveBeenCalledTimes(1);
+    expect(guardResultReporter.verifyAfterCleanup).not.toHaveBeenCalled();
+    expect(guardResultReporter.emitAfterCleanup).not.toHaveBeenCalled();
+  });
+
+  it('fails the workflow when pinned-Docker cleanup verification fails', async () => {
+    const verificationError = new Error('guarded containers remain');
+    const guardResultReporter = {
+      captureBeforeCleanup: jest.fn().mockResolvedValue(undefined),
+      markCleanupFailed: jest.fn(),
+      verifyAfterCleanup: jest.fn().mockRejectedValue(verificationError),
+      emitAfterCleanup: jest.fn(),
+    };
+
+    await expect(runMainWorkflow(
+      baseConfig,
+      createWorkflowDependencies({
+        runAgentCommand: jest.fn().mockResolvedValue({ exitCode: 1 }),
+      }),
+      createWorkflowOptions({
+        performCleanup: jest.fn().mockResolvedValue(undefined),
+        guardResultReporter,
+      }),
+    )).rejects.toBe(verificationError);
+
     expect(guardResultReporter.markCleanupFailed).toHaveBeenCalledTimes(1);
     expect(guardResultReporter.emitAfterCleanup).not.toHaveBeenCalled();
   });
@@ -695,6 +725,7 @@ describe('runMainWorkflow', () => {
     const guardResultReporter = {
       captureBeforeCleanup: jest.fn().mockResolvedValue(undefined),
       markCleanupFailed: jest.fn(),
+      verifyAfterCleanup: jest.fn(),
       emitAfterCleanup: jest.fn(),
     };
 

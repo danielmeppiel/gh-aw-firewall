@@ -292,6 +292,7 @@ export async function runMainWorkflow(
   // Step 4: Cleanup (logs will be preserved automatically if they exist)
   try {
     await performCleanup();
+    await guardResultReporter?.verifyAfterCleanup();
   } catch (error) {
     guardResultReporter?.markCleanupFailed();
     throw error;

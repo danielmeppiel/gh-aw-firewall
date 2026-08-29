@@ -1,5 +1,10 @@
 import { startContainers } from './container-lifecycle';
-import { setAwfDockerHost, getLocalDockerEnv } from './docker-host';
+import {
+  getAwfDockerExecutable,
+  getLocalDockerEnv,
+  setAwfDockerExecutable,
+  setAwfDockerHost,
+} from './docker-host';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -20,6 +25,7 @@ describe('setAwfDockerHost / getLocalDockerEnv (DOCKER_HOST isolation)', () => {
       process.env.DOCKER_HOST = originalDockerHost;
     }
     setAwfDockerHost(undefined);
+    setAwfDockerExecutable('docker');
     jest.clearAllMocks();
   });
 
@@ -78,5 +84,10 @@ describe('setAwfDockerHost / getLocalDockerEnv (DOCKER_HOST isolation)', () => {
     const env = getLocalDockerEnv();
     // Non-loopback TCP must be removed so docker CLI falls back to the local socket
     expect(env.DOCKER_HOST).toBeUndefined();
+  });
+
+  it('freezes an absolute Docker executable for post-agent teardown', () => {
+    setAwfDockerExecutable('/usr/bin/docker');
+    expect(getAwfDockerExecutable()).toBe('/usr/bin/docker');
   });
 });

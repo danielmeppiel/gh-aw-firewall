@@ -1,6 +1,6 @@
 import execa from 'execa';
 import { logger } from './logger';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { SQUID_CONTAINER_NAME } from './constants';
 
 /**
@@ -10,7 +10,7 @@ export async function runComposeDown(
   workDir: string,
   options: { reject?: boolean } = {},
 ): Promise<void> {
-  await execa('docker', ['compose', 'down', '-v', '-t', '1'], {
+  await execa(getAwfDockerExecutable(), ['compose', 'down', '-v', '-t', '1'], {
     cwd: workDir,
     stdout: process.stderr,
     stderr: 'inherit',
@@ -39,7 +39,7 @@ export async function runComposeDown(
 async function fixSquidLogPermissionsBeforeShutdown(): Promise<void> {
   try {
     const result = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['exec', '--user', 'root', SQUID_CONTAINER_NAME, 'chmod', '-R', 'a+rX', '/var/log/squid'],
       { env: getLocalDockerEnv(), reject: false },
     );

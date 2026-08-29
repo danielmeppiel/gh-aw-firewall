@@ -31,6 +31,7 @@ function createProxyWebSocket({
   getModelPolicyBlockState,
   buildModelPolicyError,
   trackWebSocketTokenUsage,
+  recordUpstreamResponse,
 }) {
   const guardDeps = {
     getEffectiveTokenBlockState,
@@ -58,6 +59,7 @@ function createProxyWebSocket({
     sanitizeForLog,
     shouldStripHeader,
     trackWebSocketTokenUsage,
+    recordUpstreamResponse,
   });
   /**
    * Handle a WebSocket upgrade request by tunnelling through the Squid proxy.
