@@ -9,6 +9,7 @@ import { LogSource, ParsedLogEntry } from '../types';
 import { parseLogLine, parseAuditJsonlLine } from './log-parser';
 import { logger } from '../logger';
 import { isInternalAwfDomain } from './internal-domain-filter';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 
 /**
  * Statistics for a single domain
@@ -174,12 +175,12 @@ export async function loadAllLogs(source: LogSource): Promise<ParsedLogEntry[]> 
     }
     logger.debug(`Loading logs from container: ${source.containerName}`);
     try {
-      const result = await execa('docker', [
+      const result = await execa(getAwfDockerExecutable(), [
         'exec',
         source.containerName,
         'cat',
         '/var/log/squid/access.log',
-      ]);
+      ], { env: getLocalDockerEnv(), extendEnv: false });
       content = result.stdout;
     } catch (error) {
       logger.debug(`Failed to read from container: ${error}`);

@@ -3,6 +3,101 @@ import * as path from 'path';
 
 type ExecaReturnValue = execa.ExecaReturnValue<string>;
 
+const GUARD_RESULT_PIPE_LAUNCHER = `
+import os
+import signal
+import subprocess
+import sys
+import time
+
+close_reader = sys.argv[1] == "1"
+read_fd, write_fd = os.pipe()
+environment = os.environ.copy()
+environment["AWF_GUARD_RESULT_FD"] = str(write_fd)
+forwarded_signals = {signal.SIGINT, signal.SIGTERM}
+signal.pthread_sigmask(signal.SIG_BLOCK, forwarded_signals)
+reader_open = True
+if close_reader:
+    os.close(read_fd)
+    reader_open = False
+child = subprocess.Popen(
+    sys.argv[2:],
+    env=environment,
+    pass_fds=(write_fd,),
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stderr,
+    start_new_session=True,
+)
+os.close(write_fd)
+
+class TerminationRequested(Exception):
+    pass
+
+def request_termination(signum, _frame):
+    raise TerminationRequested(signum)
+
+def terminate_and_reap(signum):
+    try:
+        os.killpg(child.pid, signum)
+    except ProcessLookupError:
+        pass
+
+    deadline = time.monotonic() + 3.5
+    while time.monotonic() < deadline:
+        child.poll()
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    try:
+        child.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+signal.signal(signal.SIGTERM, request_termination)
+signal.signal(signal.SIGINT, request_termination)
+try:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, forwarded_signals)
+
+    if reader_open:
+        while True:
+            chunk = os.read(read_fd, 4096)
+            if not chunk:
+                break
+            offset = 0
+            while offset < len(chunk):
+                written = os.write(1, chunk[offset:])
+                if written == 0:
+                    raise BrokenPipeError("guard-result forwarding write was partial")
+                offset += written
+        os.close(read_fd)
+        reader_open = False
+
+    status = child.wait()
+except TerminationRequested as termination:
+    signal.pthread_sigmask(signal.SIG_BLOCK, forwarded_signals)
+    if reader_open:
+        os.close(read_fd)
+    terminate_and_reap(termination.args[0])
+    os._exit(128 + termination.args[0])
+except BaseException:
+    signal.pthread_sigmask(signal.SIG_BLOCK, forwarded_signals)
+    if reader_open:
+        os.close(read_fd)
+    terminate_and_reap(signal.SIGTERM)
+    raise
+
+sys.exit(status if status >= 0 else 128 - status)
+`.trim();
+
 export interface AwfOptions {
   allowDomains?: string[];
   blockDomains?: string[];
@@ -33,6 +128,10 @@ export interface AwfOptions {
   copilotApiTarget?: string; // Custom Copilot API target (--copilot-api-target)
   openaiApiTarget?: string; // Custom OpenAI API target (--openai-api-target)
   anthropicApiTarget?: string; // Custom Anthropic API target (--anthropic-api-target)
+  captureGuardResult?: boolean; // Capture the result through an inherited anonymous pipe
+  closeGuardResultReader?: boolean; // Close the anonymous-pipe reader before AWF emits
+  proxyLogsDir?: string; // Host path used for Squid and API-proxy logs
+  topologyAttach?: string[]; // Trusted external containers to attach to awf-net
 }
 
 export interface AwfResult {
@@ -42,6 +141,7 @@ export interface AwfResult {
   success: boolean;
   timedOut: boolean;
   workDir?: string; // Extracted from stderr logs
+  guardResult?: string; // Raw newline-delimited guard-result channel output
 }
 
 /**
@@ -98,6 +198,12 @@ export class AwfRunner {
 
     if (options.imageTag) {
       args.push('--image-tag', options.imageTag);
+    }
+    if (options.proxyLogsDir) {
+      args.push('--proxy-logs-dir', options.proxyLogsDir);
+    }
+    for (const containerName of options.topologyAttach ?? []) {
+      args.push('--topology-attach', containerName);
     }
 
     // Add volume mounts
@@ -169,7 +275,6 @@ export class AwfRunner {
     if (options.noRateLimit) {
       args.push('--no-rate-limit');
     }
-
     // Add --env-all flag
     if (options.envAll) {
       args.push('--env-all');
@@ -188,7 +293,7 @@ export class AwfRunner {
     // Add the command to execute
     args.push(command);
 
-    const execOptions = {
+    const execOptions: execa.Options = {
       reject: false, // Don't throw on non-zero exit
       all: true,
       timeout: options.timeout || 120000, // Default 2 minutes
@@ -196,12 +301,28 @@ export class AwfRunner {
         ...process.env,
         ...options.env,
       },
+      ...(options.captureGuardResult ? { stripFinalNewline: false } : {}),
     };
 
     let result: ExecaReturnValue;
+    let guardResult: string | undefined;
 
     try {
-      result = await execa('node', [this.awfPath, ...args], execOptions);
+      if (options.captureGuardResult || options.closeGuardResultReader) {
+        result = await execa('/usr/bin/python3', [
+          '-c',
+          GUARD_RESULT_PIPE_LAUNCHER,
+          options.closeGuardResultReader ? '1' : '0',
+          process.execPath,
+          this.awfPath,
+          ...args,
+        ], {
+          ...execOptions,
+        });
+        guardResult = options.captureGuardResult ? result.stdout || '' : undefined;
+      } else {
+        result = await execa(process.execPath, [this.awfPath, ...args], execOptions);
+      }
     } catch (error: any) {
       // Handle timeout
       if (error.timedOut) {
@@ -211,6 +332,7 @@ export class AwfRunner {
           stderr: error.stderr || '',
           success: false,
           timedOut: true,
+          guardResult,
         };
       }
       throw error;
@@ -226,6 +348,7 @@ export class AwfRunner {
         success: false,
         timedOut: true,
         workDir: this.extractWorkDir(result.stderr || ''),
+        guardResult,
       };
     }
 
@@ -242,6 +365,7 @@ export class AwfRunner {
       success: exitCode === 0,
       timedOut: false,
       workDir,
+      guardResult,
     };
   }
 

@@ -1,5 +1,6 @@
 import execa from 'execa';
 import { logger } from '../logger';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 
 const IPV4_REGEX = /^(\d{1,3}\.){3}\d{1,3}$/;
 
@@ -23,10 +24,10 @@ const IPV4_REGEX = /^(\d{1,3}\.){3}\d{1,3}$/;
 export function resolveDockerHostGateway(): string | undefined {
   // Method 1: Docker bridge network gateway (matches most Docker setups)
   try {
-    const { stdout } = execa.sync('docker', [
+    const { stdout } = execa.sync(getAwfDockerExecutable(), [
       'network', 'inspect', 'bridge',
       '-f', '{{(index .IPAM.Config 0).Gateway}}',
-    ], { timeout: 5000, maxBuffer: 1024 });
+    ], { timeout: 5000, maxBuffer: 1024, env: getLocalDockerEnv(), extendEnv: false });
     const ip = stdout.trim();
     if (ip && IPV4_REGEX.test(ip)) {
       logger.debug(`Resolved Docker host-gateway IP via bridge network: ${ip}`);

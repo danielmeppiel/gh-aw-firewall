@@ -24,7 +24,12 @@ import { applyConfigFilePrecedence } from './preflight';
 import { registerSignalHandlers } from './signal-handler';
 import { validateOptions } from './validate-options';
 import { probeSplitFilesystem } from '../dind-probe';
-import { assertTopologySupported, connectTopologyContainers } from '../topology';
+import {
+  assertTopologySupported,
+  connectTopologyContainers,
+  disconnectTopologyContainers,
+  TOPOLOGY_NETWORK_NAME,
+} from '../topology';
 import { runDindBootstrap } from '../dind-bootstrap';
 import { adaptExternalRuntimeBackend } from '../external-runtime-backend';
 import type { ExternalAgentRuntimeBackend } from '../external-runtime-backend';
@@ -42,6 +47,17 @@ import {
   shutdownEnclaveGithubCliProxy,
 } from '../enclave/github-gateway';
 import type { WrapperConfig } from '../types';
+import {
+  setAwfDockerEnvironment,
+  setAwfDockerExecutable,
+} from '../docker-host';
+import {
+  buildTrustedDockerEnvironment,
+  createGuardResultSinkFromEnvironment,
+  createGuardResultReporter,
+  GuardResultReporter,
+  type GuardResultSink,
+} from '../guard-result';
 
 const SENSITIVE_CONFIG_KEYS = new Set([
   'openaiApiKey',
@@ -53,6 +69,8 @@ const SENSITIVE_CONFIG_KEYS = new Set([
   'githubToken',
   // Secret-derived allowlist entries must not appear in logs or the audit artifact.
   'sensitiveAllowedDomains',
+  // Internal, non-secret binding material is intentionally absent from logs.
+  'guardResultInvocationId',
 ]);
 
 const REFLECT_COMMAND = 'curl --fail --silent --show-error --noproxy "*" http://api-proxy:10000/reflect';
@@ -106,6 +124,7 @@ function buildCleanupFn(
 ) {
   return async (signal?: string) => {
     let externalRuntimeCleanupError: unknown;
+    let topologyDisconnectError: unknown;
     if (signal) {
       logger.info(`Received ${signal}, cleaning up...`);
     }
@@ -184,6 +203,22 @@ function buildCleanupFn(
           logger.warn('Failed to write the incomplete enclave audit marker.', error);
         }
       }
+      if (!config.keepContainers
+        && config.networkIsolation
+        && config.topologyAttach?.length) {
+        try {
+          await disconnectTopologyContainers(
+            TOPOLOGY_NETWORK_NAME,
+            config.topologyAttach,
+          );
+        } catch (error) {
+          topologyDisconnectError = error;
+          logger.warn(
+            'Topology peer disconnect failed; continuing with container teardown.',
+            error,
+          );
+        }
+      }
       await stopContainers(config.workDir, config.keepContainers);
     }
 
@@ -219,6 +254,7 @@ function buildCleanupFn(
       logger.info(`Host iptables rules preserved (--keep-containers enabled)`);
     }
     if (externalRuntimeCleanupError) throw externalRuntimeCleanupError;
+    if (topologyDisconnectError) throw topologyDisconnectError;
   };
 }
 
@@ -248,6 +284,16 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
   if (reflect && args.length > 0) {
     console.error('Error: --reflect cannot be used with a command.');
     process.exit(1);
+  }
+
+  let guardResultSink: GuardResultSink | undefined;
+  try {
+    guardResultSink = createGuardResultSinkFromEnvironment();
+    await guardResultSink?.ready();
+  } catch (error) {
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+    return;
   }
 
   // Command argument handling:
@@ -285,6 +331,39 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
   // Validate all options and assemble the config.
   // Calls process.exit(1) on any validation failure.
   const config = validateOptions(options as Record<string, unknown>, agentCommand);
+  let guardResultReporter: GuardResultReporter | undefined;
+  try {
+    if (guardResultSink) {
+      guardResultReporter = await createGuardResultReporter(
+        config,
+        guardResultSink,
+      );
+      if (guardResultReporter.trustedDockerExecutable) {
+        setAwfDockerExecutable(guardResultReporter.trustedDockerExecutable);
+      }
+      if (guardResultReporter.trustedDockerExecutable
+        && guardResultReporter.trustedDockerHost
+        && guardResultReporter.trustedControlDirectory) {
+        setAwfDockerEnvironment(buildTrustedDockerEnvironment(
+          guardResultReporter.trustedDockerExecutable,
+          guardResultReporter.trustedDockerHost,
+          guardResultReporter.trustedControlDirectory,
+        ));
+      }
+    }
+  } catch (error) {
+    if (guardResultReporter) {
+      await guardResultReporter.closeWithoutResult();
+    } else {
+      await guardResultSink?.closeWithoutResult();
+    }
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+    return;
+  }
+  if (guardResultReporter) {
+    config.guardResultInvocationId = guardResultReporter.invocationId;
+  }
   if (reflect) {
     config.additionalEnv = {
       ...config.additionalEnv,
@@ -294,11 +373,13 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
 
   // Apply --docker-host override for AWF's own container operations.
   // This must be called before startContainers/stopContainers/runAgentCommand.
-  setAwfDockerHost(config.awfDockerHost);
+  setAwfDockerHost(
+    guardResultReporter?.trustedDockerHost ?? config.awfDockerHost,
+  );
 
   // Auto-detect split filesystem in DinD environments when no explicit prefix is set.
   // This probe runs a lightweight container to check if the daemon can see runner paths.
-  if (!config.dockerHostPathPrefix) {
+  if (!config.dockerHostPathPrefix && !guardResultReporter) {
     const probeResult = await probeSplitFilesystem(config.workDir);
     if (probeResult.prefix) {
       config.dockerHostPathPrefix = probeResult.prefix;
@@ -339,6 +420,8 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
       () => containersStarted,
       () => hostIptablesSetup,
     )();
+    guardResultReporter?.markWorkflowFailure();
+    await guardResultReporter?.emitFailure();
     console.error('Process exiting with code: 1');
     process.exit(1);
     return;
@@ -419,6 +502,7 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
         onContainersStarted: () => {
           containersStarted = true;
         },
+        guardResultReporter,
       }
     );
 
@@ -426,7 +510,18 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
     process.exit(exitCode);
   } catch (error) {
     logger.error('Fatal error:', error);
-    await performCleanup();
+    try {
+      await performCleanup();
+      await guardResultReporter?.verifyAfterCleanup();
+    } catch (cleanupError) {
+      guardResultReporter?.markCleanupFailed();
+      logger.error('Cleanup failed:', cleanupError);
+    }
+    try {
+      await guardResultReporter?.emitFailure();
+    } catch (guardResultError) {
+      logger.error('Failed to emit AWF guard result:', guardResultError);
+    }
     console.error(`Process exiting with code: 1`);
     process.exit(1);
   }

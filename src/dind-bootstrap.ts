@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import execa from 'execa';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { logger } from './logger';
 import { WrapperConfig } from './types';
 import { resolveDindStagingImage } from './image-resolver';
@@ -41,7 +41,7 @@ async function preStageDindDirs(workDir: string, stagingImage: string): Promise<
     .map((dirName) => `/awf-work/${dirName}`)
     .join(' ');
   await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'run',
       '--rm',
@@ -52,7 +52,7 @@ async function preStageDindDirs(workDir: string, stagingImage: string): Promise<
       '-c',
       `set -eu; mkdir -p ${stageDirs}; chmod 0777 /awf-work ${stageDirs}`,
     ],
-    { env: getLocalDockerEnv() },
+    { env: getLocalDockerEnv(), extendEnv: false },
   );
 }
 
@@ -82,7 +82,7 @@ async function stageEngineBinary(
     fs.closeSync(sourceFd);
   }
   await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'run',
       '--rm',
@@ -96,6 +96,7 @@ async function stageEngineBinary(
     ],
     {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       input: binaryBytes,
     },
   );

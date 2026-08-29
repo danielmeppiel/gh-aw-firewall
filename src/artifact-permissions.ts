@@ -6,7 +6,7 @@ import { parseImageTag } from './image-tag';
 import { agentImageRole, resolveRuntimeImageFor, type ImageManifestConfig } from './image-resolver';
 import { logger } from './logger';
 import { applyHostPathPrefixToVolumes } from './services/host-path-prefix';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 
 export function isBenignArtifactPermissionError(error: unknown): boolean {
   const details: string[] = [];
@@ -52,8 +52,9 @@ export function isBenignArtifactPermissionError(error: unknown): boolean {
  */
 function resolveLocalImageId(imageRef: string): string | undefined {
   try {
-    const result = execa.sync('docker', ['image', 'inspect', '--format', '{{.Id}}', imageRef], {
+    const result = execa.sync(getAwfDockerExecutable(), ['image', 'inspect', '--format', '{{.Id}}', imageRef], {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       reject: false,
     });
     if (result.exitCode !== 0) return undefined;
@@ -129,7 +130,7 @@ export function fixArtifactPermissionsForRootless(
     const mount = applyHostPathPrefixToVolumes([`${path.resolve(dir)}:/fix:rw`], dockerHostPathPrefix)[0];
     try {
       const result = execa.sync(
-        'docker',
+        getAwfDockerExecutable(),
         [
           'run',
           '--rm',
@@ -157,7 +158,7 @@ export function fixArtifactPermissionsForRootless(
           '-c',
           'chown -R "$TUID:$TGID" /fix 2>/dev/null; chmod -R a+rwX /fix',
         ],
-        { env: getLocalDockerEnv(), reject: false },
+        { env: getLocalDockerEnv(), extendEnv: false, reject: false },
       );
 
       if (result.exitCode !== 0) {

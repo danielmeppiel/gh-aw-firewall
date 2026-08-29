@@ -14,6 +14,7 @@ jest.mock('../redact-secrets');
 jest.mock('../option-parsers');
 jest.mock('../dind-probe');
 jest.mock('../dind-bootstrap');
+jest.mock('../topology');
 jest.mock('./preflight');
 jest.mock('./signal-handler');
 jest.mock('./validate-options');
@@ -43,7 +44,16 @@ import * as sbxManager from '../sbx-manager';
 import * as enclaveGateway from '../enclave/gateway';
 import * as enclaveGithubGateway from '../enclave/github-gateway';
 import * as externalRuntimeResolver from '../external-runtime-backend-resolver';
+import * as topology from '../topology';
+import * as dockerHost from '../docker-host';
+import * as guardResult from '../guard-result';
 import { MAIN_ACTION_STUB_CONFIG, setupMainActionTestHarness } from './main-action.test-utils';
+import {
+  GUARD_RESULT_FD_ENV,
+  type GuardResultRecord,
+  type GuardResultReporter,
+  type GuardResultSink,
+} from '../guard-result';
 
 const {
   mkdirSync: mockMkdirSync,
@@ -69,6 +79,7 @@ const mockedEnclaveGateway = enclaveGateway as jest.Mocked<typeof enclaveGateway
 const mockedEnclaveGithubGateway =
   enclaveGithubGateway as jest.Mocked<typeof enclaveGithubGateway>;
 const mockedExternalRuntimeResolver = externalRuntimeResolver as jest.Mocked<typeof externalRuntimeResolver>;
+const mockedTopology = topology as jest.Mocked<typeof topology>;
 
 describe('createMainAction', () => {
   let processExitSpy: jest.SpyInstance;
@@ -96,7 +107,63 @@ describe('createMainAction', () => {
   afterEach(() => {
     processExitSpy.mockRestore();
     consoleErrorSpy.mockRestore();
+    jest.restoreAllMocks();
   });
+
+  function installGuardResultHarness() {
+    const sink: GuardResultSink = {
+      invocationId: '123e4567-e89b-42d3-a456-426614174000',
+      ready: jest.fn(async () => {}),
+      emit: jest.fn(async (_record: GuardResultRecord) => {}),
+      closeWithoutResult: jest.fn(async () => {}),
+    };
+    const reporter = {
+      invocationId: sink.invocationId,
+      trustedDockerExecutable: '/usr/bin/docker',
+      trustedDockerHost: 'unix:///run/docker.sock',
+      trustedControlDirectory: '/secure/guard-control',
+      markWorkflowFailure: jest.fn(),
+      markCleanupFailed: jest.fn(),
+      captureBeforeCleanup: jest.fn(async () => {}),
+      verifyAfterCleanup: jest.fn(async () => {}),
+      emitAfterCleanup: jest.fn(async () => {}),
+      emitFailure: jest.fn(async () => {}),
+      closeWithoutResult: jest.fn(async () => {}),
+    } as unknown as GuardResultReporter;
+    const createSink = jest.spyOn(
+      guardResult,
+      'createGuardResultSinkFromEnvironment',
+    ).mockReturnValue(sink);
+    const createReporter = jest.spyOn(
+      guardResult,
+      'createGuardResultReporter',
+    ).mockResolvedValue(reporter);
+    const buildEnvironment = jest.spyOn(
+      guardResult,
+      'buildTrustedDockerEnvironment',
+    ).mockReturnValue({
+      HOME: '/secure/guard-control',
+      PATH: '/usr/bin',
+      DOCKER_HOST: 'unix:///run/docker.sock',
+    });
+    const setExecutable = jest.spyOn(
+      dockerHost,
+      'setAwfDockerExecutable',
+    ).mockImplementation(() => {});
+    const setEnvironment = jest.spyOn(
+      dockerHost,
+      'setAwfDockerEnvironment',
+    ).mockImplementation(() => {});
+    return {
+      sink,
+      reporter,
+      createSink,
+      createReporter,
+      buildEnvironment,
+      setExecutable,
+      setEnvironment,
+    };
+  }
 
   describe('when args is empty', () => {
     it('exits with code 1 and prints usage error', async () => {
@@ -127,6 +194,125 @@ describe('createMainAction', () => {
         expect.anything(),
       );
     });
+  });
+
+  it('rejects an invalid guard-result FD before validation or agent launch', async () => {
+    process.env[GUARD_RESULT_FD_ENV] = 'not-a-descriptor';
+    const action = createMainAction(getOptionValueSource);
+
+    try {
+      await expect(action(['echo hello'], {})).rejects.toThrow('process.exit: 1');
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(`Invalid ${GUARD_RESULT_FD_ENV}`),
+      );
+      expect(mockedValidateOptions.validateOptions).not.toHaveBeenCalled();
+      expect(mockedCliWorkflow.runMainWorkflow).not.toHaveBeenCalled();
+    } finally {
+      delete process.env[GUARD_RESULT_FD_ENV];
+    }
+  });
+
+  it('pins trusted Docker controls and binds the invocation before agent launch', async () => {
+    const guard = installGuardResultHarness();
+    mockedValidateOptions.validateOptions.mockReturnValue({
+      ...MAIN_ACTION_STUB_CONFIG,
+      enableApiProxy: true,
+    } as import('../types').WrapperConfig);
+    const action = createMainAction(getOptionValueSource);
+
+    await action(['echo hello'], {});
+
+    expect(guard.sink.ready).toHaveBeenCalledTimes(1);
+    expect(guard.createReporter).toHaveBeenCalledWith(
+      expect.objectContaining({ enableApiProxy: true }),
+      guard.sink,
+    );
+    expect(guard.setExecutable).toHaveBeenCalledWith('/usr/bin/docker');
+    expect(guard.buildEnvironment).toHaveBeenCalledWith(
+      '/usr/bin/docker',
+      'unix:///run/docker.sock',
+      '/secure/guard-control',
+    );
+    expect(guard.setEnvironment).toHaveBeenCalledWith({
+      HOME: '/secure/guard-control',
+      PATH: '/usr/bin',
+      DOCKER_HOST: 'unix:///run/docker.sock',
+    });
+    expect(mockedDockerManager.setAwfDockerHost)
+      .toHaveBeenCalledWith('unix:///run/docker.sock');
+    expect(mockedCliWorkflow.runMainWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        guardResultInvocationId: guard.sink.invocationId,
+      }),
+      expect.anything(),
+      expect.objectContaining({ guardResultReporter: guard.reporter }),
+    );
+  });
+
+  it('closes the authoritative reporter when trusted Docker setup fails', async () => {
+    const guard = installGuardResultHarness();
+    guard.setExecutable.mockImplementationOnce(() => {
+      throw new Error('frozen executable rejected');
+    });
+    const action = createMainAction(getOptionValueSource);
+
+    await expect(action(['echo hello'], {})).rejects.toThrow('process.exit: 1');
+
+    expect(guard.reporter.closeWithoutResult).toHaveBeenCalledTimes(1);
+    expect(guard.sink.closeWithoutResult).not.toHaveBeenCalled();
+    expect(mockedCliWorkflow.runMainWorkflow).not.toHaveBeenCalled();
+  });
+
+  it('closes the caller pipe when reporter creation fails', async () => {
+    const guard = installGuardResultHarness();
+    guard.createReporter.mockRejectedValueOnce(new Error('trust boundary rejected'));
+    const action = createMainAction(getOptionValueSource);
+
+    await expect(action(['echo hello'], {})).rejects.toThrow('process.exit: 1');
+
+    expect(guard.sink.closeWithoutResult).toHaveBeenCalledTimes(1);
+    expect(mockedCliWorkflow.runMainWorkflow).not.toHaveBeenCalled();
+  });
+
+  it('retains guard evidence when cleanup verification and emission fail', async () => {
+    const guard = installGuardResultHarness();
+    mockedCliWorkflow.runMainWorkflow.mockRejectedValueOnce(
+      new Error('agent workflow failed'),
+    );
+    (guard.reporter.verifyAfterCleanup as jest.Mock).mockRejectedValueOnce(
+      new Error('guarded container remains'),
+    );
+    (guard.reporter.emitFailure as jest.Mock).mockRejectedValueOnce(
+      new Error('reader closed'),
+    );
+    const action = createMainAction(getOptionValueSource);
+
+    await expect(action(['echo hello'], {})).rejects.toThrow('process.exit: 1');
+
+    expect(guard.reporter.markCleanupFailed).toHaveBeenCalledTimes(1);
+    expect(mockedLogger.error).toHaveBeenCalledWith(
+      'Cleanup failed:',
+      expect.objectContaining({ message: 'guarded container remains' }),
+    );
+    expect(mockedLogger.error).toHaveBeenCalledWith(
+      'Failed to emit AWF guard result:',
+      expect.objectContaining({ message: 'reader closed' }),
+    );
+  });
+
+  it('emits a guarded failure when runtime selection fails before workflow launch', async () => {
+    const guard = installGuardResultHarness();
+    mockedExternalRuntimeResolver.resolveExternalRuntimeBackend
+      .mockImplementationOnce(() => {
+        throw new Error('runtime resolution failed');
+      });
+    const action = createMainAction(getOptionValueSource);
+
+    await expect(action(['echo hello'], {})).rejects.toThrow('process.exit: 1');
+
+    expect(guard.reporter.markWorkflowFailure).toHaveBeenCalledTimes(1);
+    expect(guard.reporter.emitFailure).toHaveBeenCalledTimes(1);
+    expect(mockedCliWorkflow.runMainWorkflow).not.toHaveBeenCalled();
   });
 
   describe('when --reflect is used with a command', () => {
@@ -771,6 +957,7 @@ describe('createMainAction', () => {
         ...MAIN_ACTION_STUB_CONFIG,
         agentCommand: `agent --token ${secretValue}`,
         openaiApiKey: 'sk-secret',
+        guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
       } as unknown as import('../types').WrapperConfig;
       mockedRedactSecrets.redactSecrets.mockImplementation((s: string) =>
         s.replace(secretValue, '[REDACTED]')
@@ -779,6 +966,7 @@ describe('createMainAction', () => {
       const redacted = testHelpers.redactConfigForLogging(configWithSecrets);
 
       expect(redacted).not.toHaveProperty('openaiApiKey');
+      expect(redacted).not.toHaveProperty('guardResultInvocationId');
       expect(redacted.agentCommand).toContain('[REDACTED]');
       expect(redacted.agentCommand).not.toContain(secretValue);
     });
@@ -872,6 +1060,27 @@ describe('createMainAction', () => {
       );
       expect(mockedHostIptables.cleanupHostIptables).toHaveBeenCalled();
       expect(mockedDockerManager.cleanup).toHaveBeenCalled();
+    });
+
+    it('continues container teardown when topology peer disconnect fails', async () => {
+      const disconnectError = new Error('disconnect failed');
+      mockedTopology.disconnectTopologyContainers.mockRejectedValueOnce(disconnectError);
+      const performCleanup = testHelpers.buildCleanupFn(
+        {
+          ...MAIN_ACTION_STUB_CONFIG,
+          networkIsolation: true,
+          topologyAttach: ['guard-upstream'],
+        },
+        () => true,
+        () => false,
+      );
+
+      await expect(performCleanup()).rejects.toBe(disconnectError);
+      expect(mockedDockerManager.stopContainers).toHaveBeenCalled();
+      expect(mockedLogger.warn).toHaveBeenCalledWith(
+        'Topology peer disconnect failed; continuing with container teardown.',
+        disconnectError,
+      );
     });
 
     it('preserves audits after an enclave drain failure', async () => {

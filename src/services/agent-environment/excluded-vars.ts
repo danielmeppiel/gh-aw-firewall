@@ -21,6 +21,8 @@ export function buildExclusionSet(config: WrapperConfig): Set<string> {
     'AWF_ENSURE_USR_LOCAL_BIN',
     'AWF_STAGED_RUNNER_BINARY_NAME',
     'AWF_GEMINI_ENABLED',
+    'AWF_GUARD_RESULT_FD',
+    'AWF_GUARD_RESULT_INVOCATION_ID',
     'MCP_GATEWAY_HOST_DOMAIN',
     'AWF_ENCLAVE_MCP_CAPABILITY',
     'AWF_ENCLAVE_MCP_GATEWAY_IDENTITY',
@@ -60,6 +62,22 @@ export function buildExclusionSet(config: WrapperConfig): Set<string> {
     // Exclude the OpenAI endpoint override so the sidecar-isolated endpoint
     // URL is never visible to the untrusted agent via its environment.
     excludedEnvVars.add('OPENAI_ENDPOINT_OVERRIDE');
+  }
+
+  if (config.guardResultInvocationId) {
+    for (const name of [
+      'DOCKER_HOST',
+      'DOCKER_CONTEXT',
+      'DOCKER_CONFIG',
+      'DOCKER_TLS',
+      'DOCKER_TLS_VERIFY',
+      'DOCKER_CERT_PATH',
+      'DOCKER_API_VERSION',
+      'DOCKER_DEFAULT_PLATFORM',
+      'DOCKER_CLI_PLUGIN_EXTRA_DIRS',
+    ]) {
+      excludedEnvVars.add(name);
+    }
   }
 
   // A secret-backed OpenAI base URL supplied through

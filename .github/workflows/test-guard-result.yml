@@ -1,0 +1,93 @@
+name: Guard Result Lifecycle
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-result-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard-result:
+    name: Strict Topology Guard Result
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build project
+        run: npm run build
+
+      - name: Build local service images
+        run: |
+          retry_docker_build() {
+            local image="$1"
+            local context="$2"
+            local attempt
+            for attempt in 1 2 3; do
+              if docker build -t "$image" "$context"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep $((attempt * 10))
+              fi
+            done
+            return 1
+          }
+          retry_docker_build ghcr.io/github/gh-aw-firewall/squid:latest containers/squid/
+          retry_docker_build ghcr.io/github/gh-aw-firewall/agent:latest containers/agent/
+          retry_docker_build ghcr.io/github/gh-aw-firewall/api-proxy:latest containers/api-proxy/
+
+      - name: Pre-test cleanup
+        run: ./scripts/ci/cleanup.sh || true
+
+      - name: Run real lifecycle regression
+        run: |
+          set -o pipefail
+          npm run test:integration -- \
+            --runInBand \
+            --testPathPatterns="api-proxy-guard-result" \
+            --verbose 2>&1 | tee /tmp/guard-result-jest.log
+        env:
+          JEST_TIMEOUT: 900000
+
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          docker ps -a || true
+          docker logs awf-squid 2>&1 || true
+          docker logs awf-api-proxy 2>&1 || true
+          docker logs awf-agent 2>&1 || true
+          if [ -f /tmp/guard-result-jest.log ]; then
+            failure=$(tail -120 /tmp/guard-result-jest.log | tr '\n' ' ' | cut -c1-4000)
+            echo "::error title=Strict topology regression failed::$failure"
+          fi
+          find "$GITHUB_WORKSPACE/.guard-result-diagnostics" -maxdepth 6 -type f \
+            -print -exec sed -n '1,240p' {} \; 2>/dev/null || true
+          find /tmp -maxdepth 2 -type d -name 'awf-*' -print 2>/dev/null || true
+
+      - name: Post-test cleanup
+        if: always()
+        run: |
+          docker rm -f awf-guard-result-upstream 2>/dev/null || true
+          ./scripts/ci/cleanup.sh || true
+          rm -rf "$GITHUB_WORKSPACE/.guard-result-diagnostics"

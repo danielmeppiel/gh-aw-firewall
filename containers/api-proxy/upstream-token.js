@@ -5,7 +5,7 @@ const { computeTokenBudgetUsage } = require('./token-budget-log');
 function setupTokenTracking(proxyRes, body, {
   requestId, provider, req, res, startTime, billingInfo,
   initiatorSent, span, isStreaming,
-  trackTokenUsage, sanitizeForLog, metrics, otel, logRequest,
+  trackTokenUsage, sanitizeForLog, metrics, otel, logRequest, onTerminal,
 }) {
   // Extract model from request body as fallback for token tracking when the
   // upstream response omits the model field (e.g., Copilot SDK streaming).
@@ -25,6 +25,7 @@ function setupTokenTracking(proxyRes, body, {
       return budgetResult;
     },
     onSpanEnd: (statusCode) => {
+      if (typeof onTerminal === 'function') onTerminal(statusCode);
       otel.endSpan(span, statusCode);
     },
   });

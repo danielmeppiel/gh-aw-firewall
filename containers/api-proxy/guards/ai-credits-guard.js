@@ -83,7 +83,7 @@ let aiCreditsState = createAiCreditsState();
 const aiCreditsConfigCache = {
   rawMax: undefined,
   rawDefault: undefined,
-  parsed: { max: null, defaultPricing: null },
+  parsed: { max: null, configuredMax: null, defaultPricing: null },
 };
 
 function getAiCreditsConfig() {
@@ -113,6 +113,7 @@ function getAiCreditsConfig() {
   const parsedMax = parsePositiveNumber(rawMax);
   aiCreditsConfigCache.parsed = {
     max: parsedMax ? Math.min(parsedMax, HARD_CAP_AI_CREDITS) : null,
+    configuredMax: parsedMax,
     defaultPricing,
   };
   return aiCreditsConfigCache.parsed;
@@ -402,6 +403,7 @@ function applyAiCreditsUsage(normalizedUsage, model, provider = undefined) {
 }
 
 function getAiCreditsReflectState() {
+  const config = getAiCreditsConfig();
   const byModel = {};
   for (const [model, usage] of Object.entries(aiCreditsState.byModel)) {
     byModel[model] = {
@@ -417,10 +419,16 @@ function getAiCreditsReflectState() {
       dynamic_selector: usage.dynamicSelector || null,
     };
   }
-  return {
+  const reflectState = {
     total: roundCredits(aiCreditsState.totalAiCredits),
     by_model: byModel,
   };
+  if (process.env.AWF_GUARD_RESULT_INVOCATION_ID) {
+    reflectState.configured_max = config.configuredMax;
+    reflectState.effective_max = config.max || HARD_CAP_AI_CREDITS;
+    reflectState.hard_cap = HARD_CAP_AI_CREDITS;
+  }
+  return reflectState;
 }
 
 function getAiCreditsBlockState() {
@@ -464,7 +472,7 @@ function resetAiCreditsGuardForTests() {
   aiCreditsState = createAiCreditsState();
   aiCreditsConfigCache.rawMax = undefined;
   aiCreditsConfigCache.rawDefault = undefined;
-  aiCreditsConfigCache.parsed = { max: null, defaultPricing: null };
+  aiCreditsConfigCache.parsed = { max: null, configuredMax: null, defaultPricing: null };
   delete process.env.AWF_AI_CREDITS_USED;
 }
 

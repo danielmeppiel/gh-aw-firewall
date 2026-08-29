@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import execa from 'execa';
 import * as yaml from 'js-yaml';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { logger } from './logger';
 import { NETWORK_NAME } from './config/network-policy';
 
@@ -34,10 +34,11 @@ async function isDockerDaemonReachable(): Promise<boolean> {
   for (let attempt = 1; attempt <= DAEMON_PING_RETRIES; attempt++) {
     try {
       const result = await execa(
-        'docker',
+        getAwfDockerExecutable(),
         ['info', '--format', '{{.ServerVersion}}'],
         {
           env: getLocalDockerEnv(),
+          extendEnv: false,
           timeout: DAEMON_PING_TIMEOUT_MS,
           reject: false,
         },
@@ -114,10 +115,11 @@ export async function connectTopologyContainers(
   for (const name of containerNames) {
     log.info(`Network-isolation: connecting container "${name}" to "${networkName}"...`);
     const result = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['network', 'connect', networkName, name],
       {
         env: getLocalDockerEnv(),
+        extendEnv: false,
         reject: false,
       },
     );
@@ -129,11 +131,42 @@ export async function connectTopologyContainers(
         log.info(`Container "${name}" is already attached to "${networkName}".`);
         continue;
       }
+
       throw new Error(
         `Failed to connect container "${name}" to network "${networkName}": ` +
         (stderr || `docker network connect exited with code ${result.exitCode}`),
       );
     }
+  }
+}
+
+/** Disconnect externally-launched peers before Compose removes the network. */
+export async function disconnectTopologyContainers(
+  networkName: string,
+  containerNames: string[],
+  log: TopologyLogger = logger,
+): Promise<void> {
+  for (const name of containerNames) {
+    const result = await execa(
+      getAwfDockerExecutable(),
+      ['network', 'disconnect', '-f', networkName, name],
+      {
+        env: getLocalDockerEnv(),
+        extendEnv: false,
+        reject: false,
+      },
+    );
+    if (result.exitCode !== 0) {
+      const stderr = (result.stderr || '').trim();
+      if (/not connected|no such network|no such container/i.test(stderr)) {
+        continue;
+      }
+      throw new Error(
+        `Failed to disconnect container "${name}" from network "${networkName}": `
+        + (stderr || `docker network disconnect exited with code ${result.exitCode}`),
+      );
+    }
+    log.info(`Disconnected topology peer "${name}" from "${networkName}".`);
   }
 }
 
@@ -156,14 +189,14 @@ export async function getTopologyContainerIps(
   for (const name of containerNames) {
     try {
       const result = await execa(
-        'docker',
+        getAwfDockerExecutable(),
         [
           'inspect',
           '--format',
           `{{(index .NetworkSettings.Networks "${networkName}").IPAddress}}`,
           name,
         ],
-        { env: getLocalDockerEnv(), reject: false },
+        { env: getLocalDockerEnv(), extendEnv: false, reject: false },
       );
       const ip = (result.stdout || '').trim();
       if (ip && IPV4_REGEX.test(ip)) {

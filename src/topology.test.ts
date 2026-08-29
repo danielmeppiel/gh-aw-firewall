@@ -7,12 +7,14 @@ import {
   TOPOLOGY_NETWORK_NAME,
   assertTopologySupported,
   connectTopologyContainers,
+  disconnectTopologyContainers,
   getTopologyContainerIps,
   patchComposeWithTopologyHosts,
 } from './topology';
 
 jest.mock('execa');
 jest.mock('./docker-host', () => ({
+  getAwfDockerExecutable: () => 'docker',
   getLocalDockerEnv: () => ({ ...process.env }),
 }));
 jest.mock('./logger', () => ({
@@ -154,6 +156,53 @@ describe('topology', () => {
     });
   });
 
+  describe('disconnectTopologyContainers', () => {
+    it('disconnects every external peer with the frozen Docker controls', async () => {
+      mockedExeca.mockResolvedValue({ exitCode: 0, stderr: '' } as any);
+
+      await disconnectTopologyContainers(
+        TOPOLOGY_NETWORK_NAME,
+        ['guard-upstream', 'mcp-gateway'],
+      );
+
+      expect(mockedExeca).toHaveBeenNthCalledWith(
+        1,
+        'docker',
+        ['network', 'disconnect', '-f', TOPOLOGY_NETWORK_NAME, 'guard-upstream'],
+        expect.objectContaining({ extendEnv: false }),
+      );
+      expect(mockedExeca).toHaveBeenNthCalledWith(
+        2,
+        'docker',
+        ['network', 'disconnect', '-f', TOPOLOGY_NETWORK_NAME, 'mcp-gateway'],
+        expect.objectContaining({ extendEnv: false }),
+      );
+    });
+
+    it.each([
+      'container is not connected to network',
+      'no such network: awf-net',
+      'no such container: stale-peer',
+    ])('treats an already-absent peer as disconnected: %s', async (stderr) => {
+      mockedExeca.mockResolvedValueOnce({ exitCode: 1, stderr } as any);
+
+      await expect(
+        disconnectTopologyContainers(TOPOLOGY_NETWORK_NAME, ['stale-peer']),
+      ).resolves.toBeUndefined();
+    });
+
+    it.each([
+      ['permission denied', 'permission denied'],
+      ['', 'exited with code 1'],
+    ])('fails when a peer cannot be disconnected: %s', async (stderr, message) => {
+      mockedExeca.mockResolvedValueOnce({ exitCode: 1, stderr } as any);
+
+      await expect(
+        disconnectTopologyContainers(TOPOLOGY_NETWORK_NAME, ['guard-upstream']),
+      ).rejects.toThrow(message);
+    });
+  });
+
   describe('getTopologyContainerIps', () => {
     it('returns IP addresses for connected containers', async () => {
       mockedExeca.mockResolvedValueOnce({ exitCode: 0, stdout: '172.30.0.40' } as any);
@@ -290,6 +339,29 @@ describe('topology', () => {
       patchComposeWithTopologyHosts(tmpDir, new Map([['x', '1.2.3.4']]), log);
 
       expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('Could not find agent service'));
+    });
+
+    it('warns when the chroot hosts file cannot be patched', () => {
+      const missingHostsFile = path.join(tmpDir, 'missing', 'hosts');
+      const compose = {
+        services: {
+          agent: {
+            volumes: [`${missingHostsFile}:/host/etc/hosts:ro`],
+          },
+        },
+      };
+      fs.writeFileSync(path.join(tmpDir, 'docker-compose.yml'), yaml.dump(compose));
+      const log = { info: jest.fn(), warn: jest.fn() };
+
+      patchComposeWithTopologyHosts(
+        tmpDir,
+        new Map([['mcp-gateway', '172.30.0.40']]),
+        log,
+      );
+
+      expect(log.warn).toHaveBeenCalledWith(
+        expect.stringContaining('Could not patch chroot hosts file'),
+      );
     });
   });
 });

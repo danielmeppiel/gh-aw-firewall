@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const { recordLocalProxyResponse } = require('./guard-result-state');
 
 function createHealthCheckHandler(adapter) {
   return (_req, res) => {
@@ -83,6 +84,12 @@ function createWebSocketUpgradeHandler(adapter, proxyWebSocket) {
 
   const handler = (req, socket, head) => {
     if (!adapter.isEnabled()) {
+      recordLocalProxyResponse({
+        eventType: 'websocket_provider_not_configured',
+        requestId: null,
+        provider: adapter.name,
+        statusCode: 503,
+      });
       socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -91,6 +98,12 @@ function createWebSocketUpgradeHandler(adapter, proxyWebSocket) {
     // Bedrock SigV4 is implemented for buffered HTTP requests. Never allow an
     // unsigned WebSocket upgrade to escape through an AWS-authenticated adapter.
     if (adapter.getRequestSigner?.()) {
+      recordLocalProxyResponse({
+        eventType: 'websocket_signing_unsupported',
+        requestId: null,
+        provider: adapter.name,
+        statusCode: 503,
+      });
       socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -149,6 +162,12 @@ function createProviderServer(adapter, deps) {
       const response = adapter.getUnconfiguredResponse
         ? adapter.getUnconfiguredResponse()
         : { statusCode: 503, body: { error: `${adapter.name} proxy not configured` } };
+      recordLocalProxyResponse({
+        eventType: 'provider_not_configured',
+        requestId: null,
+        provider: adapter.name,
+        statusCode: response.statusCode,
+      });
       res.writeHead(response.statusCode, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(response.body));
       return;

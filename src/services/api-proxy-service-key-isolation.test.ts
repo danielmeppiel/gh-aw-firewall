@@ -70,6 +70,42 @@ describe('API proxy sidecar: API key isolation', () => {
         });
       });
 
+      it('does not expose guard-result handles or invocation binding to the agent', () => {
+        withEnvVar('AWF_GUARD_RESULT_FD', '3', () => {
+          withEnvVar('AWF_GUARD_RESULT_INVOCATION_ID', 'attacker-value', () => {
+            const configWithProxy = {
+              ...mockConfig,
+              enableApiProxy: true,
+              openaiApiKey: 'sk-test-key',
+              envAll: true,
+              guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
+              additionalEnv: {
+                DOCKER_HOST: 'tcp://attacker:2375',
+                DOCKER_CONTEXT: 'attacker',
+                DOCKER_CONFIG: '/tmp/gh-aw/docker-config',
+              },
+            };
+            const result = generateDockerCompose(
+              configWithProxy,
+              mockNetworkConfigWithProxy,
+            );
+            const agentEnv = result.services.agent.environment as Record<string, string>;
+            const proxyEnv = result.services['api-proxy'].environment as Record<string, string>;
+
+            expect(Object.prototype.hasOwnProperty.call(agentEnv, 'AWF_GUARD_RESULT_FD')).toBe(false);
+            expect(Object.prototype.hasOwnProperty.call(agentEnv, 'AWF_GUARD_RESULT_INVOCATION_ID')).toBe(false);
+            expect(Object.prototype.hasOwnProperty.call(proxyEnv, 'AWF_GUARD_RESULT_FD')).toBe(false);
+            expect(proxyEnv.AWF_GUARD_RESULT_INVOCATION_ID)
+              .toBe('123e4567-e89b-42d3-a456-426614174000');
+            expect(JSON.stringify(result.services.agent)).not.toContain('AWF_GUARD_RESULT');
+            expect(JSON.stringify(result.services.agent)).not.toContain('DOCKER_CONTEXT');
+            expect(JSON.stringify(result.services.agent)).not.toContain('DOCKER_CONFIG');
+            expect(JSON.stringify(result.services.agent)).not.toContain('tcp://attacker:2375');
+            expect(JSON.stringify(result)).not.toContain('AWF_GUARD_RESULT_FD');
+          });
+        });
+      });
+
       it('should not leak CODEX_API_KEY to agent when api-proxy is enabled with envAll', () => {
         // Simulate the key being in process.env AND envAll enabled.
         // The host's real CODEX_API_KEY must not reach the agent; a placeholder is

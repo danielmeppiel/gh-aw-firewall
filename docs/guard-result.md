@@ -1,0 +1,203 @@
+# Host guard-result contract
+
+AWF can optionally return one structured, host-consumable result after an
+API-proxy run. This internal interface lets a trusted wrapper distinguish an
+AWF-local guard rejection from the same HTTP status returned by an upstream
+provider after the proxy container has been removed.
+
+The interface is disabled unless `AWF_GUARD_RESULT_FD` is set. Its absence does
+not change startup, cleanup, output, or child exit-code behavior.
+
+## Channel
+
+`AWF_GUARD_RESULT_FD` must name a caller-created **anonymous pipe** descriptor
+number greater than or equal to 3. AWF verifies all of the following:
+
+- `fstat(fd).isFIFO()`; and
+- `/proc/self/fd/<fd>` resolves exactly to `pipe:[<inode>]`.
+- `/proc/self/fdinfo/<fd>` reports a writable access mode.
+
+Regular files, symlink-opened files, named FIFOs, sockets, terminals, closed
+descriptors, and hosts without Linux `/proc` are rejected before the agent
+starts. AWF consumes and deletes the environment variable before invoking
+Docker. The descriptor number is not added to Compose configuration or any
+container environment.
+
+The contract also rejects configurations that expose host procfs, a container
+runtime socket, or a network Docker daemon to the agent, including
+`--enable-dind`. Such access would let the agent replace the authoritative
+API-proxy container and invalidate the trust boundary.
+
+Before the agent starts, AWF resolves `docker` from `PATH` to a canonical,
+root-owned, non-writable absolute executable outside every agent-writable host
+mount. Snapshot reads and post-cleanup verification use that frozen path with
+argument-array execution. All Docker lifecycle and diagnostic calls use the
+same frozen executable and a minimal environment containing only `HOME`,
+`PATH`, and the canonical `DOCKER_HOST`; Docker context, config-path, TLS, and
+plugin routing overrides are rejected. A configured `--docker-host` must use
+the exact `unix:///absolute/path` grammar and its socket must be outside
+agent-writable mounts; TCP Docker endpoints are not accepted for this contract.
+
+The contract also rejects external agent runtimes, all host access, and custom
+mounts that expose host procfs, runtime sockets, or the host Docker CLI
+configuration.
+
+`HOME` points to a mode-`0700` control directory under a validated
+runner-runtime directory outside `/tmp`, the workspace, session state, home
+tool directories, system binds, and all custom agent mounts. A fixed directory
+name serializes guarded invocations on the runner, and stale agent containers
+are removed through the pinned Docker control path before sensitive
+configuration is written. The directory is removed after cleanup verification
+and before result emission. Host access is rejected entirely while this
+contract is active.
+
+AWF immediately transfers the output descriptor to a minimal AWF-owned writer
+process and closes its own copy. Docker and Compose children therefore cannot
+inherit the output descriptor. The writer launches no child processes. At the
+end of the run it performs one synchronous write of at most 4096 bytes, verifies
+the complete byte count, closes the descriptor, and reports write failure to
+the wrapper. A partial write or `EPIPE` makes the AWF invocation fail.
+
+This shell example connects the dedicated stream to a caller-owned reader
+without creating a filesystem-backed channel. The reader receives the raw
+record, including its terminating newline, and must validate framing before
+using it:
+
+```bash
+exec {guard_fd}> >(trusted-guard-result-reader)
+set +e
+AWF_GUARD_RESULT_FD="$guard_fd" \
+  awf --enable-api-proxy --max-ai-credits 10 -- your-command
+awf_status=$?
+set -e
+exec {guard_fd}>&-
+wait
+```
+
+A caller should read at most one newline-terminated record and wait for EOF.
+No record means the contract was not enabled or AWF could not complete the
+channel. The reader should impose the same timeout it applies to the AWF
+process. It must reject multiple records, records larger than 4096 bytes,
+invalid JSON, and unsupported schema versions.
+
+## Lifecycle and trust boundary
+
+The API proxy maintains a secret-free in-memory event ledger. Every terminal
+local guard decision, upstream response, rate limit, validation rejection, and
+transport abort receives a proxy-generated event UUID and monotonically
+increasing sequence. Client request IDs are included only for diagnostics; they
+do not authorize a classification.
+
+The ledger also tracks active request generations. After the agent exits, AWF
+waits for zero active requests and requires two consecutive snapshots with the
+same generation, terminal event, counters, and authoritative credit total.
+In-flight or unstable state remains an ordinary indeterminate failure.
+
+After the host observes the agent exit, AWF reads `/reflect` from the still-live
+API-proxy process with `docker exec`. It validates:
+
+- schema version and the non-secret per-invocation UUID generated by AWF;
+- proxy instance UUID, process start time, and snapshot freshness;
+- finite AI-credit total, configured maximum, effective maximum, and hard cap;
+- terminal-event sequence and event linkage; and
+- AI-credit guard totals against the authoritative proxy total and effective
+  maximum.
+
+Only this allowlisted subset is retained in AWF memory. Prompts, request or
+response bodies, headers, credentials, target hosts, paths, and model-level
+usage are not copied to the host result.
+
+AWF captures before Compose teardown and emits after cleanup. If cleanup fails,
+the record retains authentic proxy evidence and sets `cleanup.status` to
+`failed`; AWF still exits as a failure. An interrupted run may produce no
+record, which callers must treat as an ordinary failure rather than a guard
+authorization.
+
+With `--keep-containers`, `cleanup.status` is `skipped`, never `succeeded`, so a
+consumer cannot authorize the result as a completed guarded teardown.
+
+After normal cleanup, AWF uses the frozen Docker executable to confirm the
+guarded proxy, agent, init, and Squid containers are absent. This prevents a
+writable earlier `PATH` entry from turning a no-op Docker shim into a successful
+cleanup result.
+
+## Version 1 record
+
+Every record has:
+
+```json
+{
+  "schema_version": 1,
+  "result_type": "awf_guard_result",
+  "classification": "local_guard_rejection",
+  "reason": "ai_credits_limit_exceeded",
+  "invocation": {
+    "id": "AWF-generated UUID",
+    "github_run_id": null,
+    "github_run_attempt": null
+  },
+  "agent_exit_code": 1,
+  "cleanup": { "status": "succeeded" },
+  "captured_at": "2026-08-28T12:00:00.000Z",
+  "emitted_at": "2026-08-28T12:00:01.000Z",
+  "proxy": {
+    "instance_id": "proxy-generated UUID",
+    "version": "0.23.1",
+    "started_at": "2026-08-28T11:59:00.000Z",
+    "snapshot_at": "2026-08-28T12:00:00.000Z",
+    "snapshot_age_ms": 2
+  },
+  "ai_credits": {
+    "total": 10.25,
+    "configured_max": 10,
+    "effective_max": 10,
+    "hard_cap": 10000
+  },
+  "terminal_event": {
+    "event_id": "proxy-generated UUID",
+    "sequence": 2,
+    "occurred_at": "2026-08-28T11:59:59.000Z",
+    "kind": "local_guard",
+    "type": "ai_credits_limit_exceeded",
+    "status_code": 403,
+    "provider": "copilot",
+    "request_id": "diagnostic correlation only",
+    "total_ai_credits": 10.25,
+    "max_ai_credits": 10,
+    "hard_cap": false
+  },
+  "local_guard_rejections": 1,
+  "upstream_http_403": { "count": 0, "last": null }
+}
+```
+
+`github_run_id` and `github_run_attempt` are optional telemetry copied when
+available. They are never used as authorization evidence.
+
+| Classification | Meaning |
+|---|---|
+| `local_guard_rejection` | The terminal proxy event is an authoritative local `ai_credits_limit_exceeded` rejection and the host-observed agent exit is nonzero. |
+| `upstream_http_403` | The terminal proxy event is an upstream HTTP 403, not a local guard. |
+| `below_limit` | A maximum is configured, authoritative usage is below it, and no terminal guard applies. |
+| `limit_not_configured` | No configurable maximum applies; the absolute hard cap remains active. |
+| `indeterminate` | Evidence is missing, unavailable, malformed, stale, internally inconsistent, non-terminal, or belongs to another local guard. The `reason` distinguishes these cases. |
+
+Classification follows `terminal_event`, not aggregate counts. An unrelated
+earlier upstream 403 therefore does not invalidate a later terminal local guard,
+and a provider 403 cannot become a credit abort merely because usage also meets
+the threshold. A later `local_response` event (for example a rate limit or
+transport error) invalidates an earlier credit rejection as the terminal cause.
+
+A consumer may recognize an AI-credit abort only when all of these hold:
+
+- `schema_version === 1`;
+- `result_type === "awf_guard_result"`;
+- `classification === "local_guard_rejection"`;
+- `reason === "ai_credits_limit_exceeded"`;
+- `cleanup.status === "succeeded"`; and
+- the separately observed AWF process status is nonzero and equals
+  `agent_exit_code`.
+
+All missing, malformed, stale, conflicting, or unsupported evidence fails
+closed as an ordinary command failure. Future breaking changes require a new
+`schema_version`; version 1 readers must reject other versions.

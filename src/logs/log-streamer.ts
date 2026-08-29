@@ -11,6 +11,7 @@ import { LogFormatter } from './log-formatter';
 import { parseLogLine } from './log-parser';
 import { logger } from '../logger';
 import { trackPidForPortSync, isPidTrackingAvailable } from '../pid-tracker';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 
 /**
  * Options for streaming logs
@@ -108,8 +109,10 @@ async function streamFromContainer(
     ? ['exec', containerName, 'tail', '-f', '/var/log/squid/access.log']
     : ['exec', containerName, 'cat', '/var/log/squid/access.log'];
 
-  const proc = execa('docker', args, {
+  const proc = execa(getAwfDockerExecutable(), args, {
     reject: false,
+    env: getLocalDockerEnv(),
+    extendEnv: false,
   });
 
   await runWithSignalHandling(proc, formatter, parse, withPid);

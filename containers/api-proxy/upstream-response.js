@@ -3,6 +3,10 @@
 const { createLogRequestCompletion, createLogUpstreamAuthError, buildCopilotAuthErrorMessage } = require('./upstream-log');
 const { handle400WithRetry } = require('./upstream-retry');
 const { setupTokenTracking } = require('./upstream-token');
+const {
+  recordLocalProxyResponse,
+  recordUpstreamResponse,
+} = require('./guard-result-state');
 
 /** Maximum number of times to retry a Copilot 400 "model not supported" response. */
 const MAX_MODEL_NOT_SUPPORTED_RETRIES = 2;
@@ -131,13 +135,40 @@ function createUpstreamResponseHandlers({
           otel,
         });
         if (didRetry) return;
+        recordUpstreamResponse({
+          requestId,
+          provider,
+          statusCode: proxyRes.statusCode,
+          requestToken: req.awfGuardResultRequestToken,
+        });
       });
       return;
     }
 
+    let terminalFinalized = false;
+    const recordUpstreamTerminal = () => {
+      if (terminalFinalized || res.awfGuardResultAborted === true) return;
+      terminalFinalized = true;
+      recordUpstreamResponse({
+        requestId,
+        provider,
+        statusCode: proxyRes.statusCode,
+        requestToken: req.awfGuardResultRequestToken,
+      });
+    };
     proxyRes.on('data', (chunk) => { responseBytes += chunk.length; });
     proxyRes.on('end', () => {
       logRequestCompletion(proxyRes.statusCode, responseBytes, initiatorSent, billingInfo, completionCtx);
+      if (!terminalFinalized && res.awfGuardResultAborted !== true) {
+        recordLocalProxyResponse({
+          eventType: 'response_accounting_pending',
+          requestId,
+          provider,
+          statusCode: 202,
+          requestToken: req.awfGuardResultRequestToken,
+          completeRequest: false,
+        });
+      }
     });
 
     const resHeaders = { ...proxyRes.headers, 'x-request-id': requestId };
@@ -154,6 +185,7 @@ function createUpstreamResponseHandlers({
       metrics,
       otel,
       logRequest,
+      onTerminal: recordUpstreamTerminal,
     });
   }
 

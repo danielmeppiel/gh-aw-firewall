@@ -1,8 +1,13 @@
-import { runAgentCommand, fastKillAgentContainer } from './container-lifecycle';
+import {
+  fastKillAgentContainer,
+  parseDockerWaitExitCode,
+  runAgentCommand,
+} from './container-lifecycle';
 import { containerLifecycleTestHelpers } from './container-lifecycle.test-utils';
 import { logger } from './logger';
 import * as fs from 'fs';
 import * as path from 'path';
+import { setAwfDockerExecutable } from './docker-host';
 
 // Mock execa module
 import { mockExecaFn } from './test-helpers/mock-execa.test-utils';
@@ -15,6 +20,26 @@ describe('runAgentCommand', () => {
 
   beforeEach(() => {
     containerLifecycleTestHelpers.resetAgentExternallyKilled();
+    setAwfDockerExecutable('docker');
+  });
+
+  afterEach(() => setAwfDockerExecutable('docker'));
+
+  describe('parseDockerWaitExitCode', () => {
+    it.each([
+      ['0', 0],
+      ['86\n', 86],
+      ['255', 255],
+    ])('accepts Docker exit code %j', (output, expected) => {
+      expect(parseDockerWaitExitCode(output)).toBe(expected);
+    });
+
+    it.each(['', '-1', '1 forged', '256', '999', 'NaN'])(
+      'rejects malformed Docker wait output %j',
+      (output) => {
+        expect(() => parseDockerWaitExitCode(output)).toThrow(/Docker returned/);
+      },
+    );
   });
 
   it('should return exit code from container', async () => {
@@ -26,6 +51,20 @@ describe('runAgentCommand', () => {
     const result = await runAgentCommand(getDir(), ['github.com']);
 
     expect(result.exitCode).toBe(0);
+  });
+
+  it('uses the frozen absolute Docker executable for agent lifecycle calls', async () => {
+    setAwfDockerExecutable('/usr/bin/docker');
+    mockExecaFn.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 } as any);
+    mockExecaFn.mockResolvedValueOnce({ stdout: '0', stderr: '', exitCode: 0 } as any);
+
+    await runAgentCommand(getDir(), ['github.com']);
+
+    expect(mockExecaFn.mock.calls).not.toHaveLength(0);
+    for (const call of mockExecaFn.mock.calls) {
+      expect(call[0]).toBe('/usr/bin/docker');
+      expect(call[2]).toEqual(expect.objectContaining({ extendEnv: false }));
+    }
   });
 
   it('should return non-zero exit code when command fails', async () => {

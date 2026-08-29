@@ -392,7 +392,10 @@ describe('ai-credits-guard', () => {
     const usage = applyAiCreditsUsage({ input_tokens: 100 }, 'unknown-model');
 
     expect(usage).toBeNull();
-    expect(getAiCreditsReflectState()).toEqual({ total: 0, by_model: {} });
+    expect(getAiCreditsReflectState()).toEqual({
+      total: 0,
+      by_model: {},
+    });
     expect(lines).toContainEqual(expect.objectContaining({
       event: 'unknown_model_ai_credits_pricing',
       level: 'warn',

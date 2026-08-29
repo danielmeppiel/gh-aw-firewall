@@ -79,6 +79,11 @@ const {
   buildModelPolicyError,
 } = require('./guards/model-policy-guard');
 const { enforceGuards } = require('./proxy-guards');
+const {
+  beginProxyRequest,
+  recordLocalProxyResponse,
+  recordUpstreamResponse,
+} = require('./guard-result-state');
 
 // ── Optional token tracker (graceful degradation when not bundled) ────────────
 let trackTokenUsage;
@@ -171,6 +176,8 @@ const proxyWebSocket = createProxyWebSocket({
   getModelPolicyBlockState,
   buildModelPolicyError,
   trackWebSocketTokenUsage,
+  recordLocalProxyResponse,
+  recordUpstreamResponse,
 });
 
 // ── Proxy helpers ─────────────────────────────────────────────────────────────
@@ -216,6 +223,8 @@ const sendUpstreamRequest = createSendUpstreamRequest({
 function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = '', bodyTransform = null, requestSigner = null) {
   const clientRequestId = req.headers['x-request-id'];
   const requestId = isValidRequestId(clientRequestId) ? clientRequestId : generateRequestId();
+  const requestToken = beginProxyRequest();
+  req.awfGuardResultRequestToken = requestToken;
   const startTime = Date.now();
 
   // Start OTEL span (no-op when OTEL is not configured).
@@ -227,6 +236,19 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
   });
 
   res.setHeader('X-Request-ID', requestId);
+  if (typeof res.once === 'function') {
+    res.once('close', () => {
+      if (res.writableFinished === true || res.finished === true) return;
+      res.awfGuardResultAborted = true;
+      recordLocalProxyResponse({
+        eventType: 'downstream_closed',
+        requestId,
+        provider,
+        statusCode: 499,
+        requestToken,
+      });
+    });
+  }
   metrics.gaugeInc('active_requests', { provider });
 
   logRequest('info', 'request_start', {
@@ -249,6 +271,13 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
       status: 400,
       duration_ms: duration,
       upstream_host: targetHost,
+    });
+    recordLocalProxyResponse({
+      eventType: 'invalid_request_url',
+      requestId,
+      provider,
+      statusCode: 400,
+      requestToken,
     });
     otel.endSpan(span, 400);
     res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -276,6 +305,18 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
 
     sendUpstreamRequest(headers, {
       body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes, requestSigner,
+    });
+  }).catch((error) => {
+    otel.endSpanError(span, error, 500);
+    handleRequestError(error, {
+      res,
+      requestId,
+      provider,
+      req,
+      targetHost,
+      startTime,
+      statusCode: 500,
+      clientMessage: 'Request transformation error',
     });
   });
 }

@@ -38,6 +38,18 @@ describe('writeConfigs', () => {
     process.env = originalEnv;
   });
 
+  it('refuses a precreated docker-compose symlink without writing credentials', async () => {
+    const target = path.join(tempDir, 'attacker-target');
+    fs.writeFileSync(target, 'unchanged');
+    fs.symlinkSync(target, path.join(tempDir, 'docker-compose.yml'));
+
+    await expect(writeConfigs(buildWriteConfig(tempDir, {
+      enableApiProxy: true,
+      openaiApiKey: 'secret-must-not-be-written',
+    }))).rejects.toThrow();
+    expect(fs.readFileSync(target, 'utf8')).toBe('unchanged');
+  });
+
   describe('SSL Bump preflight guard', () => {
     it('should throw when sslBump is enabled and OpenSSL is unavailable', async () => {
       (isOpenSslAvailable as jest.Mock).mockResolvedValue(false);

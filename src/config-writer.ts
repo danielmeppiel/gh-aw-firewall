@@ -595,7 +595,19 @@ export async function writeConfigs(config: WrapperConfig): Promise<void> {
   const dockerComposePath = path.join(config.workDir, 'docker-compose.yml');
   // lineWidth: -1 disables line wrapping to prevent base64-encoded values
   // (like AWF_SQUID_CONFIG_B64) from being split across multiple lines
-  fs.writeFileSync(dockerComposePath, yaml.dump(dockerCompose, { lineWidth: -1 }), { mode: 0o600 });
+  const composeFd = fs.openSync(
+    dockerComposePath,
+    fs.constants.O_WRONLY
+      | fs.constants.O_CREAT
+      | fs.constants.O_EXCL
+      | fs.constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    fs.writeFileSync(composeFd, yaml.dump(dockerCompose, { lineWidth: -1 }));
+  } finally {
+    fs.closeSync(composeFd);
+  }
   logger.debug(`Docker Compose config written to: ${dockerComposePath}`);
 
   // Phase 7: Audit artifact writing

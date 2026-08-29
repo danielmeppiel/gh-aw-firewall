@@ -81,6 +81,7 @@ See [GitHub Actions](docs/github_actions.md) for advanced setup and `awf logs su
 - [Enterprise configuration](docs/enterprise-configuration.md) — GitHub Enterprise Cloud and Server setup
 - [Chroot mode](docs/chroot-mode.md) — use host binaries with network isolation (glibc-based daemon hosts)
 - [API proxy sidecar](docs/api-proxy-sidecar.md) — secure credential management for LLM APIs
+- [Host guard-result contract](docs/guard-result.md) — tamper-resistant local guard evidence returned after proxy teardown
 - [Authentication architecture](docs/authentication-architecture.md) — deep dive into token handling and credential isolation
 - [Authentication matrix](docs/auth-matrix.md) — supported static, BYOK, and OIDC provider combinations
 - [SSL Bump](docs/ssl-bump.md) — HTTPS content inspection for URL path filtering

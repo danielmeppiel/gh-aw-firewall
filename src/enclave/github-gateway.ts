@@ -3,7 +3,7 @@ import execa from 'execa';
 import {
   ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME,
 } from '../constants';
-import { getLocalDockerEnv } from '../docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 import type { WrapperConfig } from '../types';
 import {
   ENCLAVE_GITHUB_CONTROL_NETWORK,
@@ -71,9 +71,9 @@ export function resolveEnclaveGithubGatewayContract(
 
 async function inspectExternalProxy(contract: EnclaveGithubGatewayContract): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['inspect', '--format', '{{json .}}', contract.containerName],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (result.exitCode !== 0) {
     throw new Error('Trusted enclave GitHub proxy container is unavailable');
@@ -103,9 +103,9 @@ async function assertControlNetworkMembership(
   contract: EnclaveGithubGatewayContract,
 ): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'inspect', '--format', '{{json .}}', ENCLAVE_GITHUB_CONTROL_NETWORK],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (result.exitCode !== 0) {
     throw new Error('Enclave GitHub control network is unavailable');
@@ -142,9 +142,9 @@ async function assertExternalProxyAlias(
   contract: EnclaveGithubGatewayContract,
 ): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['inspect', '--format', '{{json .}}', contract.containerName],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (result.exitCode !== 0) {
     throw new Error('Trusted enclave GitHub proxy network attachment is unavailable');
@@ -173,7 +173,7 @@ export async function connectEnclaveGithubGateway(
   const contract = resolveEnclaveGithubGatewayContract(config, env);
   await inspectExternalProxy(contract);
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'network',
       'connect',
@@ -182,7 +182,7 @@ export async function connectEnclaveGithubGateway(
       ENCLAVE_GITHUB_CONTROL_NETWORK,
       contract.containerName,
     ],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (
     result.exitCode !== 0
@@ -199,20 +199,20 @@ export async function assertEnclaveGithubGatewayReady(config: WrapperConfig): Pr
   const contract = resolveEnclaveGithubGatewayContract(config);
   await assertControlNetworkMembership(contract);
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'inspect',
       '--format',
       '{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}',
       ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME,
     ],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (result.exitCode !== 0 || result.stdout.trim() !== 'true|healthy') {
     throw new Error('Enclave GitHub CLI proxy did not prove the issues-read-v1 route ready');
   }
   const upstream = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'exec',
       ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME,
@@ -225,7 +225,7 @@ export async function assertEnclaveGithubGatewayReady(config: WrapperConfig): Pr
       '/tmp/proxy-tls/ca.crt',
       `https://${ENCLAVE_GITHUB_PROXY_ALIAS}:${ENCLAVE_GITHUB_PROXY_PORT}/`,
     ],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (upstream.exitCode !== 0) {
     throw new Error('Enclave GitHub CLI proxy could not establish the fixed TLS route to mcpg');
@@ -239,9 +239,9 @@ export async function disconnectEnclaveGithubGateway(
   if (!isEnclaveGithubEnabled(config) || config.keepContainers) return;
   const contract = resolveEnclaveGithubGatewayContract(config, env);
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'disconnect', '-f', ENCLAVE_GITHUB_CONTROL_NETWORK, contract.containerName],
-    { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 10_000 },
   );
   if (result.exitCode !== 0) {
     throw new Error('Failed to disconnect the trusted enclave GitHub proxy');
@@ -251,9 +251,9 @@ export async function disconnectEnclaveGithubGateway(
 export async function shutdownEnclaveGithubCliProxy(config: WrapperConfig): Promise<void> {
   if (!isEnclaveGithubEnabled(config) || config.keepContainers) return;
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['stop', '--time', '5', ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME],
-    { env: getLocalDockerEnv(), reject: false, timeout: 15_000 },
+    { env: getLocalDockerEnv(), extendEnv: false, reject: false, timeout: 15_000 },
   );
   if (result.exitCode !== 0) {
     throw new Error('Failed to stop the enclave GitHub CLI proxy before audit preservation');

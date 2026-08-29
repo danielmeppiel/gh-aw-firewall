@@ -1,5 +1,11 @@
 import { startContainers } from './container-lifecycle';
-import { setAwfDockerHost, getLocalDockerEnv } from './docker-host';
+import {
+  getAwfDockerExecutable,
+  getLocalDockerEnv,
+  setAwfDockerEnvironment,
+  setAwfDockerExecutable,
+  setAwfDockerHost,
+} from './docker-host';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -11,6 +17,8 @@ jest.mock('execa', () => require('./test-helpers/mock-execa.test-utils').execaMo
 
 describe('setAwfDockerHost / getLocalDockerEnv (DOCKER_HOST isolation)', () => {
   const originalDockerHost = process.env.DOCKER_HOST;
+  const originalDockerContext = process.env.DOCKER_CONTEXT;
+  const originalDockerConfig = process.env.DOCKER_CONFIG;
 
   afterEach(() => {
     // Restore env and reset override after each test
@@ -19,7 +27,16 @@ describe('setAwfDockerHost / getLocalDockerEnv (DOCKER_HOST isolation)', () => {
     } else {
       process.env.DOCKER_HOST = originalDockerHost;
     }
+    for (const [name, value] of [
+      ['DOCKER_CONTEXT', originalDockerContext],
+      ['DOCKER_CONFIG', originalDockerConfig],
+    ] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     setAwfDockerHost(undefined);
+    setAwfDockerExecutable('docker');
+    setAwfDockerEnvironment(undefined);
     jest.clearAllMocks();
   });
 
@@ -78,5 +95,26 @@ describe('setAwfDockerHost / getLocalDockerEnv (DOCKER_HOST isolation)', () => {
     const env = getLocalDockerEnv();
     // Non-loopback TCP must be removed so docker CLI falls back to the local socket
     expect(env.DOCKER_HOST).toBeUndefined();
+  });
+
+  it('freezes an absolute Docker executable for post-agent teardown', () => {
+    setAwfDockerExecutable('/usr/bin/docker');
+    expect(getAwfDockerExecutable()).toBe('/usr/bin/docker');
+  });
+
+  it('uses only the frozen minimal Docker child environment', () => {
+    process.env.DOCKER_CONTEXT = 'attacker-context';
+    process.env.DOCKER_CONFIG = '/tmp/attacker-config';
+    setAwfDockerEnvironment({
+      HOME: '/home/runner',
+      PATH: '/usr/bin:/bin',
+      DOCKER_HOST: 'unix:///run/docker.sock',
+    });
+
+    expect(getLocalDockerEnv()).toEqual({
+      HOME: '/home/runner',
+      PATH: '/usr/bin:/bin',
+      DOCKER_HOST: 'unix:///run/docker.sock',
+    });
   });
 });

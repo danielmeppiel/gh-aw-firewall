@@ -8,6 +8,7 @@ import {
 } from '../bounded-execution';
 import { releaseSeedPermissions, resolveStagingToken, stageEnclaveSeeds, type GitRunner } from './staging';
 import { getLocalDockerEnv } from '../host-env';
+import { getAwfDockerExecutable } from '../docker-host';
 import { getSafeHostGid, getSafeHostUid } from '../host-identity';
 import { logger } from '../logger';
 import { LOCAL_ENCLAVE_MCP_SERVER_IMAGE } from '../constants';
@@ -235,8 +236,9 @@ function readRunId(paths: EnclavePaths): string | undefined {
  * container.
  */
 async function removeOrphanEnclaveContainers(runId: string): Promise<void> {
-  const listed = await execa('docker', ['ps', '-aq', '--filter', `label=${ENCLAVE_RUN_LABEL}=${runId}`], {
+  const listed = await execa(getAwfDockerExecutable(), ['ps', '-aq', '--filter', `label=${ENCLAVE_RUN_LABEL}=${runId}`], {
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: false,
     timeout: 30_000,
   });
@@ -245,8 +247,9 @@ async function removeOrphanEnclaveContainers(runId: string): Promise<void> {
   }
   const ids = listed.stdout.split('\n').map((id) => id.trim()).filter(Boolean);
   if (ids.length === 0) return;
-  const removed = await execa('docker', ['rm', '-f', ...ids], {
+  const removed = await execa(getAwfDockerExecutable(), ['rm', '-f', ...ids], {
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: false,
     timeout: 60_000,
   });

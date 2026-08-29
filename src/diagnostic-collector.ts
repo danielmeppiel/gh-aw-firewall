@@ -8,7 +8,7 @@ import {
   IPTABLES_INIT_CONTAINER_NAME,
   API_PROXY_CONTAINER_NAME,
 } from './constants';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { sanitizeDockerComposeYaml } from './compose-sanitizer';
 
 /**
@@ -49,9 +49,10 @@ export async function collectDiagnosticLogs(workDir: string): Promise<void> {
 
   for (const container of containers) {
     try {
-      const result = await execa('docker', ['logs', '--tail', '200', container], {
+      const result = await execa(getAwfDockerExecutable(), ['logs', '--tail', '200', container], {
         reject: false,
         env: getLocalDockerEnv(),
+        extendEnv: false,
       });
       if (result.exitCode === 0) {
         const combined = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
@@ -65,9 +66,9 @@ export async function collectDiagnosticLogs(workDir: string): Promise<void> {
 
     try {
       const result = await execa(
-        'docker',
+        getAwfDockerExecutable(),
         ['inspect', '--format', '{{.State.ExitCode}} {{.State.Error}}', container],
-        { reject: false, env: getLocalDockerEnv() }
+        { reject: false, env: getLocalDockerEnv(), extendEnv: false }
       );
       const state = result.stdout.trim();
       if (state) {
@@ -79,9 +80,9 @@ export async function collectDiagnosticLogs(workDir: string): Promise<void> {
 
     try {
       const result = await execa(
-        'docker',
+        getAwfDockerExecutable(),
         ['inspect', '--format', '{{json .Mounts}}', container],
-        { reject: false, env: getLocalDockerEnv() }
+        { reject: false, env: getLocalDockerEnv(), extendEnv: false }
       );
       const mounts = result.stdout.trim();
       if (mounts && mounts !== 'null') {

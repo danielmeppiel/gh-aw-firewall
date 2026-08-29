@@ -9,6 +9,7 @@ import {
 } from './artifact-permissions';
 import type { ImageManifestConfig } from './image-resolver';
 import { getLocalDockerEnv } from './host-env';
+import { getAwfDockerExecutable } from './docker-host';
 import { resolveEnclavePaths } from './enclave/paths';
 import { ENCLAVE_MCP_SERVER_CONTAINER_NAME } from './constants';
 
@@ -105,9 +106,9 @@ export function preserveIptablesAudit(
         const source = `${ENCLAVE_MCP_SERVER_CONTAINER_NAME}:/var/log/awf-enclave/${auditFile.source}`;
         const destination = path.join(targetAuditDir, auditFile.destination);
         const result = execa.sync(
-          'docker',
+          getAwfDockerExecutable(),
           ['cp', source, destination],
-          { env: getLocalDockerEnv(), reject: false },
+          { env: getLocalDockerEnv(), extendEnv: false, reject: false },
         );
         if (result.exitCode === 0) {
           logger.debug(`Copied enclave MCP server ${auditFile.source} to audit directory`);
@@ -123,13 +124,13 @@ export function preserveIptablesAudit(
     try {
       const destination = path.join(targetAuditDir, 'enclave-agent-sessions');
       const result = execa.sync(
-        'docker',
+        getAwfDockerExecutable(),
         [
           'cp',
           `${ENCLAVE_MCP_SERVER_CONTAINER_NAME}:/var/log/awf-enclave/${ENCLAVE_SESSION_DIR}`,
           destination,
         ],
-        { env: getLocalDockerEnv(), reject: false },
+        { env: getLocalDockerEnv(), extendEnv: false, reject: false },
       );
       if (result.exitCode === 0) {
         logger.debug('Copied enclave agent sessions to audit directory');

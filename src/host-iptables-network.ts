@@ -1,6 +1,6 @@
 import execa from 'execa';
 import { logger } from './logger';
-import { getLocalDockerEnv } from './docker-manager';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { AGENT_IP, API_PROXY_IP, NETWORK_NAME, NETWORK_SUBNET, SQUID_IP } from './host-iptables-shared';
 
 /**
@@ -18,7 +18,7 @@ export async function ensureFirewallNetwork(): Promise<{
   // Check if network already exists
   let networkExists = false;
   try {
-    await execa('docker', ['network', 'inspect', NETWORK_NAME], { env: getLocalDockerEnv() });
+    await execa(getAwfDockerExecutable(), ['network', 'inspect', NETWORK_NAME], { env: getLocalDockerEnv(), extendEnv: false });
     networkExists = true;
     logger.debug(`Network '${NETWORK_NAME}' already exists`);
   } catch {
@@ -28,7 +28,7 @@ export async function ensureFirewallNetwork(): Promise<{
   if (!networkExists) {
     // Network doesn't exist, create it with explicit bridge name
     logger.debug(`Creating network '${NETWORK_NAME}' with subnet ${NETWORK_SUBNET}...`);
-    await execa('docker', [
+    await execa(getAwfDockerExecutable(), [
       'network',
       'create',
       NETWORK_NAME,
@@ -36,7 +36,7 @@ export async function ensureFirewallNetwork(): Promise<{
       NETWORK_SUBNET,
       '--opt',
       'com.docker.network.bridge.name=fw-bridge',
-    ], { env: getLocalDockerEnv() });
+    ], { env: getLocalDockerEnv(), extendEnv: false });
     logger.success(`Created network '${NETWORK_NAME}' with bridge 'fw-bridge'`);
   }
 

@@ -6,6 +6,7 @@ import {
   validateCustomImageManifest,
   type ImageManifestConfig,
 } from '../image-resolver';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 
 interface PredownloadOptions {
   imageRegistry: string;
@@ -85,7 +86,11 @@ export async function predownloadCommand(options: PredownloadOptions): Promise<v
   for (const image of images) {
     logger.info(`Pulling ${image}...`);
     try {
-      await execa('docker', ['pull', image], { stdio: 'inherit' });
+      await execa(getAwfDockerExecutable(), ['pull', image], {
+        stdio: 'inherit',
+        env: getLocalDockerEnv(),
+        extendEnv: false,
+      });
       logger.info(`Successfully pulled ${image}`);
     } catch (error) {
       logger.error(`Failed to pull ${image}: ${error instanceof Error ? error.message : error}`);

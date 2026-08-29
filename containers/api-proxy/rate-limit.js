@@ -1,5 +1,7 @@
 'use strict';
 
+const { recordLocalProxyResponse } = require('./guard-result-state');
+
 function createRateLimitChecker({ limiter, metrics, logRequest, generateRequestId, isValidRequestId }) {
   /**
    * Check the rate limit for a provider and send a 429 if exceeded.
@@ -28,6 +30,12 @@ function createRateLimitChecker({ limiter, metrics, logRequest, generateRequestI
         limit_type: check.limitType,
         limit: check.limit,
         retry_after: check.retryAfter,
+      });
+      recordLocalProxyResponse({
+        eventType: 'rate_limited',
+        requestId,
+        provider,
+        statusCode: 429,
       });
 
       res.writeHead(429, {

@@ -6,6 +6,8 @@ import { isLoopbackTcpDockerHostUri } from './option-parsers';
  * When undefined, AWF auto-selects the local socket (see getLocalDockerEnv).
  */
 let awfDockerHostOverride: string | undefined;
+let awfDockerExecutable = 'docker';
+let awfDockerEnvironmentOverride: NodeJS.ProcessEnv | undefined;
 
 /**
  * Sets the Docker host to use for AWF's own container operations.
@@ -22,6 +24,21 @@ let awfDockerHostOverride: string | undefined;
  */
 export function setAwfDockerHost(host: string | undefined): void {
   awfDockerHostOverride = host;
+}
+
+/** Pin the Docker CLI selected before untrusted agent execution begins. */
+export function setAwfDockerExecutable(executable: string): void {
+  awfDockerExecutable = executable;
+}
+
+/** Return the pinned Docker CLI, or the normal PATH-resolved command by default. */
+export function getAwfDockerExecutable(): string {
+  return awfDockerExecutable;
+}
+
+/** Freeze the minimal environment used by Docker children after trust validation. */
+export function setAwfDockerEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
+  awfDockerEnvironmentOverride = environment ? { ...environment } : undefined;
 }
 
 /**
@@ -41,6 +58,9 @@ export function setAwfDockerHost(host: string | undefined): void {
  * environment — see generateDockerCompose for the passthrough logic.
  */
 export function getLocalDockerEnv(): NodeJS.ProcessEnv {
+  if (awfDockerEnvironmentOverride) {
+    return { ...awfDockerEnvironmentOverride };
+  }
   const env = { ...process.env };
 
   if (awfDockerHostOverride !== undefined) {

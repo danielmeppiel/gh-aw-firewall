@@ -1,6 +1,10 @@
 'use strict';
 
 const { buildCommonGuardChecks } = require('./guards/common-guard-checks');
+const {
+  recordLocalGuardRejection,
+  recordLocalProxyResponse,
+} = require('./guard-result-state');
 
 /** Maps numeric status codes used by guards to HTTP/1.1 reason phrases. */
 const HTTP_STATUS_LINES = {
@@ -14,17 +18,33 @@ const HTTP_STATUS_LINES = {
  * Writes a raw HTTP error response to the socket and destroys it when any
  * guard triggers, then returns true. Returns false when all guards pass.
  */
-function enforceWebSocketGuards({ socket, logRequest, requestId, provider, requestModel = null }, guardDeps) {
+function enforceWebSocketGuards({
+  socket,
+  logRequest,
+  requestId,
+  requestToken,
+  provider,
+  requestModel = null,
+}, guardDeps) {
   const guardChecks = buildCommonGuardChecks(guardDeps, requestModel, provider);
 
   for (const guard of guardChecks) {
     if (!guard.isBlocked(guard.block)) continue;
 
     const block = guard.block;
+    const guardLogFields = guard.buildLogFields(block);
     logRequest('warn', guard.eventName, {
       request_id: requestId,
       provider,
-      ...guard.buildLogFields(block),
+      ...guardLogFields,
+    });
+    recordLocalGuardRejection({
+      guardType: guard.eventName,
+      requestId,
+      provider,
+      statusCode: guard.statusCode,
+      guardLogFields,
+      requestToken,
     });
 
     const statusLine = HTTP_STATUS_LINES[guard.statusCode] || String(guard.statusCode);
@@ -37,13 +57,28 @@ function enforceWebSocketGuards({ socket, logRequest, requestId, provider, reque
   return false;
 }
 
-function enforceWebSocketRateLimit({ limiter, metrics, logRequest, socket, requestId, provider }) {
+function enforceWebSocketRateLimit({
+  limiter,
+  metrics,
+  logRequest,
+  socket,
+  requestId,
+  requestToken,
+  provider,
+}) {
   const rateCheck = limiter.check(provider, 0);
   if (!rateCheck.allowed) {
     metrics.increment('rate_limit_rejected_total', { provider, limit_type: rateCheck.limitType });
     logRequest('warn', 'rate_limited', {
       request_id: requestId, provider, limit_type: rateCheck.limitType,
       limit: rateCheck.limit, retry_after: rateCheck.retryAfter,
+    });
+    recordLocalProxyResponse({
+      eventType: 'websocket_rate_limited',
+      requestId,
+      provider,
+      statusCode: 429,
+      requestToken,
     });
     socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${rateCheck.retryAfter}\r\nConnection: close\r\n\r\n`);
     socket.destroy();
