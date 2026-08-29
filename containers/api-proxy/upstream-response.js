@@ -144,35 +144,26 @@ function createUpstreamResponseHandlers({
       return;
     }
 
-    let terminalRecorded = false;
+    let terminalFinalized = false;
     const recordUpstreamTerminal = () => {
-      if (terminalRecorded) return;
-      terminalRecorded = true;
+      if (terminalFinalized || res.awfGuardResultAborted === true) return;
+      terminalFinalized = true;
       recordUpstreamResponse({
         requestId,
         provider,
         statusCode: proxyRes.statusCode,
       });
     };
-    const recordDownstreamClose = () => {
-      if (terminalRecorded) return;
-      terminalRecorded = true;
-      recordLocalProxyResponse({
-        eventType: 'downstream_closed',
-        requestId,
-        provider,
-        statusCode: 499,
-      });
-    };
-    if (res && typeof res.once === 'function') {
-      res.once('close', recordDownstreamClose);
-    }
     proxyRes.on('data', (chunk) => { responseBytes += chunk.length; });
     proxyRes.on('end', () => {
       logRequestCompletion(proxyRes.statusCode, responseBytes, initiatorSent, billingInfo, completionCtx);
-      recordUpstreamTerminal();
-      if (res && typeof res.removeListener === 'function') {
-        res.removeListener('close', recordDownstreamClose);
+      if (!terminalFinalized && res.awfGuardResultAborted !== true) {
+        recordLocalProxyResponse({
+          eventType: 'response_accounting_pending',
+          requestId,
+          provider,
+          statusCode: 202,
+        });
       }
     });
 
@@ -190,6 +181,7 @@ function createUpstreamResponseHandlers({
       metrics,
       otel,
       logRequest,
+      onTerminal: recordUpstreamTerminal,
     });
   }
 

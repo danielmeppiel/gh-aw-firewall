@@ -419,13 +419,16 @@ function getAiCreditsReflectState() {
       dynamic_selector: usage.dynamicSelector || null,
     };
   }
-  return {
+  const reflectState = {
     total: roundCredits(aiCreditsState.totalAiCredits),
-    configured_max: config.configuredMax,
-    effective_max: config.max || HARD_CAP_AI_CREDITS,
-    hard_cap: HARD_CAP_AI_CREDITS,
     by_model: byModel,
   };
+  if (process.env.AWF_GUARD_RESULT_INVOCATION_ID) {
+    reflectState.configured_max = config.configuredMax;
+    reflectState.effective_max = config.max || HARD_CAP_AI_CREDITS;
+    reflectState.hard_cap = HARD_CAP_AI_CREDITS;
+  }
+  return reflectState;
 }
 
 function getAiCreditsBlockState() {

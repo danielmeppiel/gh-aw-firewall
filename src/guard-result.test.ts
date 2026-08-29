@@ -4,6 +4,7 @@ import * as path from 'path';
 import {
   assertGuardResultTrustBoundary,
   buildTrustedDockerEnvironment,
+  createGuardResultControlDirectory,
   createGuardResultSinkFromEnvironment,
   GUARD_RESULT_FD_ENV,
   GuardResultReporter,
@@ -191,6 +192,7 @@ function reporter(
       now: () => NOW,
       resolveDockerExecutable: () => '/usr/bin/docker',
       resolveDockerHost: () => 'unix:///run/docker.sock',
+      createControlDirectory: () => '/secure/guard-control',
       readProxyReflect: async () => rawReflect,
       verifyContainersRemoved: async () => true,
     },
@@ -452,6 +454,7 @@ describe('GuardResultReporter', () => {
         now: () => NOW,
         resolveDockerExecutable: () => '/usr/bin/docker',
         resolveDockerHost: () => 'unix:///run/docker.sock',
+        createControlDirectory: () => '/secure/guard-control',
         readProxyReflect: async () => reflectJson({
           terminal: terminalGuard,
           localEvent: terminalGuard,
@@ -633,6 +636,9 @@ describe('anonymous guard-result FD validation', () => {
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: ['/proc/1/fd:/host-fds:ro'],
       }), {})).toThrow('protected host control path');
+      expect(() => assertGuardResultTrustBoundary(config({
+        sessionStateDir: '/proc',
+      }), {})).toThrow('session state source');
     });
 
     it('canonicalizes custom mount symlinks before trust-boundary checks', () => {
@@ -660,12 +666,17 @@ describe('anonymous guard-result FD validation', () => {
     });
 
     it('allows ordinary mounted output paths because they cannot address the pipe', () => {
-      expect(() => assertGuardResultTrustBoundary(config({
-        volumeMounts: [
-          `${os.tmpdir()}:/tmp/gh-aw:rw`,
-          `${process.cwd()}:/workspace:rw`,
-        ],
-      }), {})).not.toThrow();
+      const safeTmp = fs.mkdtempSync('/tmp/gh-aw-guard-mount-');
+      try {
+        expect(() => assertGuardResultTrustBoundary(config({
+          volumeMounts: [
+            `${safeTmp}:/tmp/gh-aw:rw`,
+            `${process.cwd()}:/workspace:rw`,
+          ],
+        }), {})).not.toThrow();
+      } finally {
+        fs.rmSync(safeTmp, { recursive: true, force: true });
+      }
     });
 
     it.each([
@@ -867,20 +878,45 @@ describe('anonymous guard-result FD validation', () => {
       )).toThrow('agent-controlled path');
     });
 
+    it('rejects Docker sockets exposed through read-only system mounts', () => {
+      expect(() => resolveTrustedDockerHost(
+        config({
+          workDir: '/secure/work',
+          awfDockerHost: 'unix:///opt/docker.sock',
+        }),
+        { GITHUB_WORKSPACE: '/workspace' },
+        {
+          accessSync: jest.fn(),
+          realpathSync: (candidate) => candidate,
+          statSync: () => ({
+            isFile: () => false,
+            isSocket: () => true,
+            uid: 0,
+            mode: 0o140660,
+          }),
+          getRealUserHome: () => '/home/runner',
+          cwd: () => '/workspace',
+          tmpdir: () => '/tmp',
+        },
+      )).toThrow('agent-visible path');
+    });
+
     it('builds a minimal Docker child environment with no routing overrides', () => {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-docker-home-'));
+      const dockerHome = path.join(directory, 'docker-home');
+      fs.mkdirSync(dockerHome, { mode: 0o700 });
       try {
         expect(buildTrustedDockerEnvironment(
           '/usr/bin/docker',
           'unix:///run/docker.sock',
-          directory,
+          dockerHome,
         )).toEqual({
-          HOME: path.join(directory, 'guard-result-docker-home'),
+          HOME: dockerHome,
           PATH: expect.stringMatching(/^\/usr\/bin:/),
           DOCKER_HOST: 'unix:///run/docker.sock',
         });
         expect(
-          fs.statSync(path.join(directory, 'guard-result-docker-home')).mode & 0o077,
+          fs.statSync(dockerHome).mode & 0o077,
         ).toBe(0);
       } finally {
         fs.rmSync(directory, { recursive: true, force: true });
@@ -889,16 +925,47 @@ describe('anonymous guard-result FD validation', () => {
 
     it('rejects a precreated Docker-home symlink', () => {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-docker-home-'));
-      fs.symlinkSync('/tmp', path.join(directory, 'guard-result-docker-home'));
+      const dockerHome = path.join(directory, 'docker-home');
+      fs.symlinkSync('/tmp', dockerHome);
       try {
         expect(() => buildTrustedDockerEnvironment(
           '/usr/bin/docker',
           'unix:///run/docker.sock',
-          directory,
+          dockerHome,
         )).toThrow('protected Docker home is not a private directory');
       } finally {
         fs.rmSync(directory, { recursive: true, force: true });
       }
+    });
+
+    it('creates control state only in a host-only runner directory', () => {
+      const runnerTemp = fs.mkdtempSync(
+        path.join(path.dirname(process.cwd()), 'awf-control-root-'),
+      );
+      try {
+        const controlDirectory = createGuardResultControlDirectory(
+          config(),
+          {
+            RUNNER_TEMP: runnerTemp,
+            GITHUB_WORKSPACE: process.cwd(),
+          },
+        );
+        expect(controlDirectory.startsWith(`${runnerTemp}${path.sep}`)).toBe(true);
+        expect(fs.statSync(controlDirectory).mode & 0o077).toBe(0);
+        fs.rmSync(controlDirectory, { recursive: true, force: true });
+      } finally {
+        fs.rmSync(runnerTemp, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects a control root visible through the agent /tmp mount', () => {
+      expect(() => createGuardResultControlDirectory(
+        config(),
+        {
+          RUNNER_TEMP: '/tmp',
+          GITHUB_WORKSPACE: process.cwd(),
+        },
+      )).toThrow('no host-only control directory');
     });
   });
 

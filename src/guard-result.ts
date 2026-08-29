@@ -198,6 +198,10 @@ interface ReporterDependencies {
     config: WrapperConfig,
     environment: NodeJS.ProcessEnv,
   ) => string;
+  createControlDirectory: (
+    config: WrapperConfig,
+    environment: NodeJS.ProcessEnv,
+  ) => string;
   readProxyReflect: (workDir: string, dockerExecutable: string) => Promise<string>;
   verifyContainersRemoved: (dockerExecutable: string) => Promise<boolean>;
 }
@@ -360,6 +364,31 @@ function buildAgentWritableRoots(
   return roots.map((root) => canonicalizeForComparison(root, dependencies));
 }
 
+function buildAgentVisibleRoots(
+  config: WrapperConfig,
+  environment: NodeJS.ProcessEnv,
+  dependencies: DockerPathDependencies,
+): string[] {
+  const roots = [
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/lib',
+    '/lib64',
+    '/opt',
+    '/sys',
+    '/dev',
+    '/tmp',
+    config.workDir,
+    config.sessionStateDir,
+    config.runnerToolCachePath,
+    environment.GITHUB_WORKSPACE || dependencies.cwd(),
+    dependencies.getRealUserHome(),
+    ...(config.volumeMounts ?? []).map((mount) => mount.split(':', 1)[0]),
+  ].filter((entry): entry is string => Boolean(entry));
+  return roots.map((root) => canonicalizeForComparison(root, dependencies));
+}
+
 export function resolveTrustedDockerHost(
   config: WrapperConfig,
   environment: NodeJS.ProcessEnv = process.env,
@@ -373,11 +402,11 @@ export function resolveTrustedDockerHost(
     );
   }
 
-  const writableRoots = buildAgentWritableRoots(config, environment, dependencies);
+  const visibleRoots = buildAgentVisibleRoots(config, environment, dependencies);
   const lexicalSocketPath = path.resolve(parsed.socketPath);
-  if (writableRoots.some((root) => isPathAncestorOrSame(root, lexicalSocketPath))) {
+  if (visibleRoots.some((root) => isPathAncestorOrSame(root, lexicalSocketPath))) {
     throw new Error(
-      `Invalid AWF guard-result configuration: Docker socket is inside an agent-writable path: ${lexicalSocketPath}`,
+      `Invalid AWF guard-result configuration: Docker socket is inside an agent-visible path: ${lexicalSocketPath}`,
     );
   }
 
@@ -396,7 +425,7 @@ export function resolveTrustedDockerHost(
     );
   }
   if (isPathAncestorOrSame('/proc', socketPath)
-    || writableRoots.some((root) => isPathAncestorOrSame(root, socketPath))) {
+    || visibleRoots.some((root) => isPathAncestorOrSame(root, socketPath))) {
     throw new Error(
       `Invalid AWF guard-result configuration: Docker socket resolves through an agent-controlled path: ${socketPath}`,
     );
@@ -407,12 +436,8 @@ export function resolveTrustedDockerHost(
 export function buildTrustedDockerEnvironment(
   dockerExecutable: string,
   dockerHost: string,
-  workDir: string,
+  dockerHome: string,
 ): NodeJS.ProcessEnv {
-  const dockerHome = path.join(workDir, 'guard-result-docker-home');
-  if (!fs.existsSync(dockerHome)) {
-    fs.mkdirSync(dockerHome, { recursive: true, mode: 0o700 });
-  }
   const homeStats = fs.lstatSync(dockerHome);
   const canonicalDockerHome = fs.realpathSync(dockerHome);
   if (!homeStats.isDirectory()
@@ -437,6 +462,54 @@ export function buildTrustedDockerEnvironment(
     PATH: [...new Set(searchDirectories)].join(path.delimiter),
     DOCKER_HOST: dockerHost,
   };
+}
+
+export function createGuardResultControlDirectory(
+  config: WrapperConfig,
+  environment: NodeJS.ProcessEnv = process.env,
+): string {
+  const candidateRoots = [
+    environment.RUNNER_TEMP,
+    environment.XDG_RUNTIME_DIR,
+  ].filter((value): value is string => Boolean(value));
+  const visibleRoots = [
+    '/tmp',
+    environment.GITHUB_WORKSPACE || process.cwd(),
+    config.sessionStateDir,
+    ...(config.volumeMounts ?? []).map((mount) => mount.split(':', 1)[0]),
+  ].filter((value): value is string => Boolean(value))
+    .map((value) => canonicalizeForComparison(value, defaultDockerPathDependencies));
+
+  for (const candidateRoot of candidateRoots) {
+    if (!path.isAbsolute(candidateRoot)) continue;
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = fs.realpathSync(candidateRoot);
+    } catch {
+      continue;
+    }
+    if (visibleRoots.some((visibleRoot) =>
+      isPathAncestorOrSame(visibleRoot, canonicalRoot))) {
+      continue;
+    }
+    const directory = fs.mkdtempSync(
+      path.join(canonicalRoot, 'awf-guard-control-'),
+    );
+    fs.chmodSync(directory, 0o700);
+    const canonicalDirectory = fs.realpathSync(directory);
+    if (!isPathAncestorOrSame(canonicalRoot, canonicalDirectory)
+      || visibleRoots.some((visibleRoot) =>
+        pathsOverlap(visibleRoot, canonicalDirectory))) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      throw new Error(
+        'Invalid AWF guard-result configuration: protected control directory escaped its trusted root',
+      );
+    }
+    return canonicalDirectory;
+  }
+  throw new Error(
+    'Invalid AWF guard-result configuration: no host-only control directory is available',
+  );
 }
 
 export function resolveTrustedDockerExecutable(
@@ -632,6 +705,22 @@ export function assertGuardResultTrustBoundary(
     if (isPathAncestorOrSame(canonicalSource, canonicalWorkDir)) {
       throw new Error(
         `Invalid AWF guard-result configuration: ${label} source ${source} aliases the protected AWF work directory`,
+      );
+    }
+  }
+  for (const [label, source] of [
+    ['workspace', workspacePath],
+    ['session state', config.sessionStateDir],
+  ] as Array<[string, string | undefined]>) {
+    if (!source) continue;
+    const canonicalSource = canonicalizeForComparison(
+      source,
+      defaultDockerPathDependencies,
+    );
+    if (protectedHostPaths.some((target) =>
+      pathsOverlap(canonicalSource, target))) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: ${label} source ${source} exposes a protected host control path`,
       );
     }
   }
@@ -843,6 +932,7 @@ const defaultReporterDependencies: ReporterDependencies = {
   now: () => new Date(),
   resolveDockerExecutable: resolveTrustedDockerExecutable,
   resolveDockerHost: resolveTrustedDockerHost,
+  createControlDirectory: createGuardResultControlDirectory,
   readProxyReflect: readApiProxyReflect,
   verifyContainersRemoved: verifyAwfContainersRemoved,
 };
@@ -1151,6 +1241,7 @@ export class GuardResultReporter {
   private readonly dependencies: ReporterDependencies;
   readonly trustedDockerExecutable: string | null;
   readonly trustedDockerHost: string | null;
+  readonly trustedControlDirectory: string | null;
   private readonly keepContainers: boolean;
   private capture: CaptureResult | undefined;
   private capturedAt: string | null = null;
@@ -1182,6 +1273,9 @@ export class GuardResultReporter {
       : null;
     this.trustedDockerHost = this.apiProxyEnabled
       ? dependencies.resolveDockerHost(config, environment)
+      : null;
+    this.trustedControlDirectory = this.apiProxyEnabled
+      ? dependencies.createControlDirectory(config, environment)
       : null;
   }
 
@@ -1263,6 +1357,9 @@ export class GuardResultReporter {
   async closeWithoutResult(): Promise<void> {
     if (this.emitted) return;
     this.emitted = true;
+    if (this.trustedControlDirectory) {
+      fs.rmSync(this.trustedControlDirectory, { recursive: true, force: true });
+    }
     await this.sink.closeWithoutResult();
   }
 
@@ -1354,6 +1451,9 @@ export class GuardResultReporter {
   private async emit(): Promise<void> {
     if (this.emitted) return;
     this.emitted = true;
+    if (this.trustedControlDirectory) {
+      fs.rmSync(this.trustedControlDirectory, { recursive: true, force: true });
+    }
     await this.sink.emit(this.buildRecord());
   }
 }

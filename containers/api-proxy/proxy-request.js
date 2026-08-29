@@ -233,6 +233,18 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
   });
 
   res.setHeader('X-Request-ID', requestId);
+  if (typeof res.once === 'function') {
+    res.once('close', () => {
+      if (res.writableFinished === true || res.finished === true) return;
+      res.awfGuardResultAborted = true;
+      recordLocalProxyResponse({
+        eventType: 'downstream_closed',
+        requestId,
+        provider,
+        statusCode: 499,
+      });
+    });
+  }
   metrics.gaugeInc('active_requests', { provider });
 
   logRequest('info', 'request_start', {

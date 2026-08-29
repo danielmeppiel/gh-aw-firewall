@@ -69,9 +69,6 @@ describe('ai-credits-guard', () => {
     expect(process.env.AWF_AI_CREDITS_USED).toBe('0.12275');
     expect(getAiCreditsReflectState()).toEqual({
       total: 0.12275,
-      configured_max: null,
-      effective_max: HARD_CAP_AI_CREDITS,
-      hard_cap: HARD_CAP_AI_CREDITS,
       by_model: {
         'gpt-5-mini': {
           input_credits: 0.0225,
@@ -397,9 +394,6 @@ describe('ai-credits-guard', () => {
     expect(usage).toBeNull();
     expect(getAiCreditsReflectState()).toEqual({
       total: 0,
-      configured_max: null,
-      effective_max: HARD_CAP_AI_CREDITS,
-      hard_cap: HARD_CAP_AI_CREDITS,
       by_model: {},
     });
     expect(lines).toContainEqual(expect.objectContaining({
@@ -708,9 +702,6 @@ describe('ai-credits-guard', () => {
     expect(isRecognizedDynamicSelector('auto', PROVIDER_OPENAI)).toBe(false);
     expect(getAiCreditsReflectState()).toEqual({
       total: 3.5,
-      configured_max: 10,
-      effective_max: 10,
-      hard_cap: HARD_CAP_AI_CREDITS,
       by_model: {
         auto: {
           input_credits: 1,

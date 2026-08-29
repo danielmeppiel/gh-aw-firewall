@@ -492,7 +492,17 @@ function trackTokenUsage(proxyRes, opts) {
         'The Accept-Encoding sanitizer should have prevented this — check if the client bypassed the proxy header rewrite.',
     });
     diag('HTTP_TRACK_UNSUPPORTED_ENCODING', { request_id: requestId, provider, path: reqPath, content_encoding: contentEncoding });
-    if (typeof opts.onSpanEnd === 'function') opts.onSpanEnd(proxyRes.statusCode);
+    if (typeof opts.onSpanEnd === 'function') {
+      let ended = false;
+      const finish = () => {
+        if (ended) return;
+        ended = true;
+        opts.onSpanEnd(proxyRes.statusCode);
+      };
+      proxyRes.once('end', finish);
+      proxyRes.once('aborted', finish);
+      proxyRes.once('close', finish);
+    }
     return;
   }
 

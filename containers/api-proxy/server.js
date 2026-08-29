@@ -163,7 +163,11 @@ const { healthResponse, reflectEndpoints, handleManagementEndpoint } = createMan
   getMaxRunsUsage: () => getMaxRunsReflectState(),
   getMaxCacheMissesUsage: () => getMaxCacheMissesReflectState(),
   getPermissionDeniedUsage: () => getPermissionDeniedReflectState(),
-  getGuardResultState: () => getGuardResultReflectState(),
+  getGuardResultState: () => (
+    process.env.AWF_GUARD_RESULT_INVOCATION_ID
+      ? getGuardResultReflectState()
+      : null
+  ),
 });
 
 function buildModelsJson() {

@@ -95,6 +95,7 @@ function createManagementHandlers(deps) {
     const cachedModels = getCachedModels();
     const runtimeModelMetadata = getRuntimeModelMetadata();
     const modelAliases = getModelAliases();
+    const guardResult = getGuardResultState();
     return {
       endpoints: getAdapters().map(adapter => {
         const info = adapter.getReflectionInfo();
@@ -116,7 +117,7 @@ function createManagementHandlers(deps) {
       runs: getMaxRunsUsage(),
       cache_misses: getMaxCacheMissesUsage(),
       permission_denied: getPermissionDeniedUsage(),
-      guard_result: getGuardResultState(),
+      ...(guardResult ? { guard_result: guardResult } : {}),
       model_api_mapping: getModelApiMappingReflect(),
     };
   }

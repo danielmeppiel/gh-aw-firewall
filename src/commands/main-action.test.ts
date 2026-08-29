@@ -44,6 +44,7 @@ import * as sbxManager from '../sbx-manager';
 import * as enclaveGateway from '../enclave/gateway';
 import * as enclaveGithubGateway from '../enclave/github-gateway';
 import * as externalRuntimeResolver from '../external-runtime-backend-resolver';
+import * as topology from '../topology';
 import { MAIN_ACTION_STUB_CONFIG, setupMainActionTestHarness } from './main-action.test-utils';
 import { GUARD_RESULT_FD_ENV } from '../guard-result';
 
@@ -71,6 +72,7 @@ const mockedEnclaveGateway = enclaveGateway as jest.Mocked<typeof enclaveGateway
 const mockedEnclaveGithubGateway =
   enclaveGithubGateway as jest.Mocked<typeof enclaveGithubGateway>;
 const mockedExternalRuntimeResolver = externalRuntimeResolver as jest.Mocked<typeof externalRuntimeResolver>;
+const mockedTopology = topology as jest.Mocked<typeof topology>;
 
 describe('createMainAction', () => {
   let processExitSpy: jest.SpyInstance;
@@ -892,6 +894,27 @@ describe('createMainAction', () => {
       );
       expect(mockedHostIptables.cleanupHostIptables).toHaveBeenCalled();
       expect(mockedDockerManager.cleanup).toHaveBeenCalled();
+    });
+
+    it('continues container teardown when topology peer disconnect fails', async () => {
+      const disconnectError = new Error('disconnect failed');
+      mockedTopology.disconnectTopologyContainers.mockRejectedValueOnce(disconnectError);
+      const performCleanup = testHelpers.buildCleanupFn(
+        {
+          ...MAIN_ACTION_STUB_CONFIG,
+          networkIsolation: true,
+          topologyAttach: ['guard-upstream'],
+        },
+        () => true,
+        () => false,
+      );
+
+      await expect(performCleanup()).rejects.toBe(disconnectError);
+      expect(mockedDockerManager.stopContainers).toHaveBeenCalled();
+      expect(mockedLogger.warn).toHaveBeenCalledWith(
+        'Topology peer disconnect failed; continuing with container teardown.',
+        disconnectError,
+      );
     });
 
     it('preserves audits after an enclave drain failure', async () => {

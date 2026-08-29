@@ -112,15 +112,14 @@ describe('proxyWebSocket', () => {
   // ── Network tunnel tests (module loaded with HTTPS_PROXY set) ─────────────
 
   describe('CONNECT tunnel and auth injection', () => {
-    let wsProxy, wsServer;
+    let wsProxy;
     let socket, connectReq, tunnel, tlsSocket;
 
     beforeAll(() => {
       // Re-require server with HTTPS_PROXY so proxyWebSocket uses the proxy URL.
       process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
       jest.resetModules();
-      wsServer = require('./server');
-      wsProxy = wsServer.proxyWebSocket;
+      wsProxy = require('./server').proxyWebSocket;
     });
 
     afterAll(() => {
@@ -139,6 +138,7 @@ describe('proxyWebSocket', () => {
       socket = makeMockSocket();
       connectReq = new EventEmitter();
       connectReq.end = jest.fn();
+      connectReq.destroy = jest.fn();
       tunnel = makeMockSocket();
       tlsSocket = new EventEmitter();
       tlsSocket.write = jest.fn();
@@ -191,6 +191,28 @@ describe('proxyWebSocket', () => {
           resolve();
         }));
       });
+    });
+
+    it('invalidates terminal state when the client closes before CONNECT', () => {
+      jest.spyOn(http, 'request').mockReturnValue(connectReq);
+
+      wsProxy(
+        makeUpgradeReq(),
+        socket,
+        Buffer.alloc(0),
+        'api.openai.com',
+        { 'Authorization': '******' },
+        'openai',
+      );
+      socket.emit('close');
+
+      expect(require('./guard-result-state').getGuardResultReflectState().last_terminal_event)
+        .toEqual(expect.objectContaining({
+          kind: 'local_response',
+          type: 'websocket_client_closed_before_handshake',
+          status_code: 499,
+        }));
+      expect(connectReq.destroy).toHaveBeenCalled();
     });
 
     it('injects Authorization header and fixes Host header in the upgrade request', () => {
@@ -246,7 +268,7 @@ describe('proxyWebSocket', () => {
       );
 
       return new Promise(resolve => setTimeout(() => {
-        expect(wsServer.reflectEndpoints().guard_result.last_terminal_event)
+        expect(require('./guard-result-state').getGuardResultReflectState().last_terminal_event)
           .toEqual(expect.objectContaining({
             kind: 'upstream_response',
             status_code: 403,
@@ -278,7 +300,7 @@ describe('proxyWebSocket', () => {
       );
 
       return new Promise(resolve => setTimeout(() => {
-        expect(wsServer.reflectEndpoints().guard_result.last_terminal_event)
+        expect(require('./guard-result-state').getGuardResultReflectState().last_terminal_event)
           .toEqual(expect.objectContaining({
             kind: 'local_response',
             type: 'websocket_handshake_invalid',

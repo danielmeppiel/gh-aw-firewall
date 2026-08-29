@@ -7,6 +7,7 @@
  */
 
 const https = require('https');
+const { EventEmitter } = require('events');
 const {
   makeReq: makeReqFactory,
   makeRes,
@@ -20,7 +21,7 @@ const {
 } = require('./test-helpers/server-mock-factories');
 
 let proxyRequest;
-let reflectEndpoints;
+let getGuardResultReflectState;
 let resetEffectiveTokenGuardForTests;
 let resetMaxRunsGuardForTests;
 let resetMaxCacheMissesGuardForTests;
@@ -29,8 +30,21 @@ let resetMaxModelMultiplierGuardForTests;
 let resetAiCreditsGuardForTests;
 let resetGuardResultStateForTests;
 
+function makeEventedRes() {
+  const res = new EventEmitter();
+  res.headersSent = false;
+  res.writableFinished = false;
+  res.setHeader = jest.fn();
+  res.writeHead = jest.fn(() => {
+    res.headersSent = true;
+  });
+  res.end = jest.fn();
+  res.destroy = jest.fn();
+  return res;
+}
+
 setupServerTestEnv(() => {
-  ({ proxyRequest, reflectEndpoints } = require('./server'));
+  ({ proxyRequest } = require('./server'));
   ({
     resetEffectiveTokenGuardForTests,
     resetMaxRunsGuardForTests,
@@ -39,7 +53,10 @@ setupServerTestEnv(() => {
     resetMaxModelMultiplierGuardForTests,
     resetAiCreditsGuardForTests,
   } = require('./proxy-request'));
-  ({ resetGuardResultStateForTests } = require('./guard-result-state'));
+  ({
+    getGuardResultReflectState,
+    resetGuardResultStateForTests,
+  } = require('./guard-result-state'));
   return { proxyRequest, resetEffectiveTokenGuardForTests, resetMaxRunsGuardForTests, resetMaxCacheMissesGuardForTests, resetPermissionDeniedGuardForTests, resetMaxModelMultiplierGuardForTests, resetAiCreditsGuardForTests, resetGuardResultStateForTests };
 });
 
@@ -122,6 +139,30 @@ describe('proxyRequest effective token guard', () => {
     expect(process.env.AWF_AI_CREDITS_USED).toBe('0.125');
 
     writeSpy.mockRestore();
+  });
+
+  it('invalidates terminal state when the client disconnects before upstream headers', async () => {
+    const cycle = createMockUpstreamCycle(https);
+    const req = makeReq();
+    const res = makeEventedRes();
+    proxyRequest(req, res, 'api.openai.com', { Authorization: '******' }, 'openai');
+    req.emit('end');
+    await flushPromises();
+
+    res.emit('close');
+    expect(getGuardResultReflectState().last_terminal_event)
+      .toEqual(expect.objectContaining({
+        kind: 'local_response',
+        type: 'downstream_closed',
+        status_code: 499,
+      }));
+
+    completeUpstreamResponse(cycle.responseHandler, { statusCode: 200 });
+    expect(getGuardResultReflectState().last_terminal_event)
+      .toEqual(expect.objectContaining({
+        kind: 'local_response',
+        type: 'downstream_closed',
+      }));
   });
 });
 
@@ -347,7 +388,7 @@ describe('proxyRequest max-ai-credits guard', () => {
     expect(payload.error.type).toBe('ai_credits_limit_exceeded');
     expect(payload.error.max_ai_credits).toBe(0.1);
     expect(payload.error.total_ai_credits).toBeGreaterThanOrEqual(0.1);
-    expect(reflectEndpoints().guard_result.last_terminal_event).toEqual(
+    expect(getGuardResultReflectState().last_terminal_event).toEqual(
       expect.objectContaining({
         kind: 'local_guard',
         type: 'ai_credits_limit_exceeded',
@@ -390,14 +431,14 @@ describe('proxyRequest max-ai-credits guard', () => {
     proxyRequest(guardedReq, guardedRes, 'api.openai.com', { Authorization: '******' }, 'openai');
     guardedReq.emit('end');
     await flushPromises();
-    expect(reflectEndpoints().guard_result.last_terminal_event)
+    expect(getGuardResultReflectState().last_terminal_event)
       .toEqual(expect.objectContaining({
         kind: 'local_guard',
         type: 'ai_credits_limit_exceeded',
       }));
 
     slowUpstream.emit('end');
-    expect(reflectEndpoints().guard_result.last_terminal_event)
+    expect(getGuardResultReflectState().last_terminal_event)
       .toEqual(expect.objectContaining({
         kind: 'upstream_response',
         status_code: 200,
@@ -434,7 +475,7 @@ describe('proxyRequest permission-denied guard', () => {
     await flushPromises();
 
     completeUpstreamResponse(cycle.responseHandler, { statusCode: 403 });
-    expect(reflectEndpoints().guard_result.last_terminal_event).toEqual(
+    expect(getGuardResultReflectState().last_terminal_event).toEqual(
       expect.objectContaining({
         kind: 'upstream_response',
         status_code: 403,

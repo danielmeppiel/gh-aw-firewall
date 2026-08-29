@@ -80,6 +80,7 @@ function createProxyErrorResponder({
   requestId,
   startTime,
   recordLocalProxyResponse,
+  onAbort,
 }) {
   let finalized = false;
   function finalize(isError, description) {
@@ -103,6 +104,7 @@ function createProxyErrorResponder({
   }
 
   function abort(reason, ...extra) {
+    if (typeof onAbort === 'function') onAbort();
     finalize(true, reason);
     recordLocalProxyResponse({
       eventType: 'websocket_tunnel_error',
@@ -145,6 +147,18 @@ function createWebSocketTunnel({
     requestModel,
     onSocketsReady,
   }) {
+    let preSecureTerminal = false;
+    let secure = false;
+    const recordPreSecureFailure = (eventType, statusCode) => {
+      if (preSecureTerminal || secure) return;
+      preSecureTerminal = true;
+      recordLocalProxyResponse({
+        eventType,
+        requestId,
+        provider,
+        statusCode,
+      });
+    };
     const { finalize, abort } = createProxyErrorResponder({
       metrics,
       logRequest,
@@ -155,6 +169,9 @@ function createWebSocketTunnel({
       requestId,
       startTime,
       recordLocalProxyResponse,
+      onAbort: () => {
+        preSecureTerminal = true;
+      },
     });
 
     if (!HTTPS_PROXY) {
@@ -180,10 +197,25 @@ function createWebSocketTunnel({
       path: `${targetHost}:443`,
       headers: { 'Host': `${targetHost}:443` },
     });
+    let connectCompleted = false;
+    const onEarlyClientClose = () => {
+      recordPreSecureFailure('websocket_client_closed_before_handshake', 499);
+      if (typeof connectReq.destroy === 'function') connectReq.destroy();
+    };
+    const onEarlyClientError = () => {
+      recordPreSecureFailure('websocket_client_error_before_handshake', 499);
+      if (typeof connectReq.destroy === 'function') connectReq.destroy();
+    };
+    socket.once('close', onEarlyClientClose);
+    socket.once('error', onEarlyClientError);
 
     connectReq.once('error', (err) => abort(`CONNECT error: ${err.message}`));
+    connectReq.once('close', () => {
+      if (!connectCompleted) abort('CONNECT closed before response');
+    });
 
     connectReq.once('connect', (connectRes, tunnel) => {
+      connectCompleted = true;
       if (connectRes.statusCode !== 200) {
         abort(`CONNECT failed: HTTP ${connectRes.statusCode}`, tunnel);
         return;
@@ -191,10 +223,16 @@ function createWebSocketTunnel({
 
       const tlsSocket = tls.connect({ socket: tunnel, servername: targetHost, rejectUnauthorized: true });
       const onTlsError = (err) => abort(`TLS handshake error: ${err.message}`, tunnel);
+      const onTlsClose = () => abort('TLS closed before WebSocket handshake', tunnel);
       tlsSocket.once('error', onTlsError);
+      tlsSocket.once('close', onTlsClose);
 
       tlsSocket.once('secureConnect', () => {
+        secure = true;
+        socket.removeListener('close', onEarlyClientClose);
+        socket.removeListener('error', onEarlyClientError);
         tlsSocket.removeListener('error', onTlsError);
+        tlsSocket.removeListener('close', onTlsClose);
 
         const forwardHeaders = {};
         for (const [name, value] of Object.entries(req.headers)) {

@@ -132,41 +132,41 @@ export async function connectTopologyContainers(
         continue;
       }
 
-      /** Disconnect externally-launched peers before Compose removes the network. */
-      export async function disconnectTopologyContainers(
-        networkName: string,
-        containerNames: string[],
-        log: TopologyLogger = logger,
-      ): Promise<void> {
-        for (const name of containerNames) {
-          const result = await execa(
-            getAwfDockerExecutable(),
-            ['network', 'disconnect', '-f', networkName, name],
-            {
-              env: getLocalDockerEnv(),
-              extendEnv: false,
-              extendEnv: false,
-              reject: false,
-            },
-          );
-          if (result.exitCode !== 0) {
-            const stderr = (result.stderr || '').trim();
-            if (/not connected|no such network|no such container/i.test(stderr)) {
-              continue;
-            }
-            throw new Error(
-              `Failed to disconnect container "${name}" from network "${networkName}": `
-              + (stderr || `docker network disconnect exited with code ${result.exitCode}`),
-            );
-          }
-          log.info(`Disconnected topology peer "${name}" from "${networkName}".`);
-        }
-      }
       throw new Error(
         `Failed to connect container "${name}" to network "${networkName}": ` +
         (stderr || `docker network connect exited with code ${result.exitCode}`),
       );
     }
+  }
+}
+
+/** Disconnect externally-launched peers before Compose removes the network. */
+export async function disconnectTopologyContainers(
+  networkName: string,
+  containerNames: string[],
+  log: TopologyLogger = logger,
+): Promise<void> {
+  for (const name of containerNames) {
+    const result = await execa(
+      getAwfDockerExecutable(),
+      ['network', 'disconnect', '-f', networkName, name],
+      {
+        env: getLocalDockerEnv(),
+        extendEnv: false,
+        reject: false,
+      },
+    );
+    if (result.exitCode !== 0) {
+      const stderr = (result.stderr || '').trim();
+      if (/not connected|no such network|no such container/i.test(stderr)) {
+        continue;
+      }
+      throw new Error(
+        `Failed to disconnect container "${name}" from network "${networkName}": `
+        + (stderr || `docker network disconnect exited with code ${result.exitCode}`),
+      );
+    }
+    log.info(`Disconnected topology peer "${name}" from "${networkName}".`);
   }
 }
 

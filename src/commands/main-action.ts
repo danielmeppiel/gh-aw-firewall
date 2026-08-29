@@ -124,6 +124,7 @@ function buildCleanupFn(
 ) {
   return async (signal?: string) => {
     let externalRuntimeCleanupError: unknown;
+    let topologyDisconnectError: unknown;
     if (signal) {
       logger.info(`Received ${signal}, cleaning up...`);
     }
@@ -205,10 +206,18 @@ function buildCleanupFn(
       if (!config.keepContainers
         && config.networkIsolation
         && config.topologyAttach?.length) {
-        await disconnectTopologyContainers(
-          TOPOLOGY_NETWORK_NAME,
-          config.topologyAttach,
-        );
+        try {
+          await disconnectTopologyContainers(
+            TOPOLOGY_NETWORK_NAME,
+            config.topologyAttach,
+          );
+        } catch (error) {
+          topologyDisconnectError = error;
+          logger.warn(
+            'Topology peer disconnect failed; continuing with container teardown.',
+            error,
+          );
+        }
       }
       await stopContainers(config.workDir, config.keepContainers);
     }
@@ -245,6 +254,7 @@ function buildCleanupFn(
       logger.info(`Host iptables rules preserved (--keep-containers enabled)`);
     }
     if (externalRuntimeCleanupError) throw externalRuntimeCleanupError;
+    if (topologyDisconnectError) throw topologyDisconnectError;
   };
 }
 
@@ -330,16 +340,21 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
         setAwfDockerExecutable(guardResultReporter.trustedDockerExecutable);
       }
       if (guardResultReporter.trustedDockerExecutable
-        && guardResultReporter.trustedDockerHost) {
+        && guardResultReporter.trustedDockerHost
+        && guardResultReporter.trustedControlDirectory) {
         setAwfDockerEnvironment(buildTrustedDockerEnvironment(
           guardResultReporter.trustedDockerExecutable,
           guardResultReporter.trustedDockerHost,
-          config.workDir,
+          guardResultReporter.trustedControlDirectory,
         ));
       }
     }
   } catch (error) {
-    await guardResultSink?.closeWithoutResult();
+    if (guardResultReporter) {
+      await guardResultReporter.closeWithoutResult();
+    } else {
+      await guardResultSink?.closeWithoutResult();
+    }
     console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
     return;
