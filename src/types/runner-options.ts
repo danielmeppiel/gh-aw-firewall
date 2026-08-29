@@ -3,6 +3,14 @@
  */
 export interface RunnerOptions {
   /**
+   * Non-secret per-process identifier used to bind an internal guard-result
+   * snapshot to the AWF invocation that requested it.
+   *
+   * @internal
+   */
+  guardResultInvocationId?: string;
+
+  /**
    * Runner topology mode for AWF compose generation.
    *
    * - 'standard' (default) - GitHub-hosted VM or self-hosted runner with local Docker.

@@ -145,6 +145,9 @@ function buildProviderRoutingEnv(config: WrapperConfig): Record<string, string> 
     // run and differ between runs/attempts.
     ...(process.env.GITHUB_RUN_ID?.trim() && { GITHUB_RUN_ID: process.env.GITHUB_RUN_ID.trim() }),
     ...(process.env.GITHUB_RUN_ATTEMPT?.trim() && { GITHUB_RUN_ATTEMPT: process.env.GITHUB_RUN_ATTEMPT.trim() }),
+    ...(config.guardResultInvocationId && {
+      AWF_GUARD_RESULT_INVOCATION_ID: config.guardResultInvocationId,
+    }),
     // Do not forward GITHUB_COPILOT_INTEGRATION_ID — api-proxy defaults to
     // 'agentic-workflows' which is the correct integration ID for AWF.
     // Note: AWF_VERSION is intentionally NOT forwarded here. It is baked into the api-proxy

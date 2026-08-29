@@ -68,6 +68,32 @@ describe('API proxy sidecar: API key isolation', () => {
           // Agent should have OPENAI_BASE_URL to proxy through sidecar
           expect(env.OPENAI_BASE_URL).toBe('http://172.30.0.30:10000');
         });
+
+        it('does not expose guard-result handles or invocation binding to the agent', () => {
+          withEnvVar('AWF_GUARD_RESULT_FD', '3', () => {
+            withEnvVar('AWF_GUARD_RESULT_INVOCATION_ID', 'attacker-value', () => {
+              const configWithProxy = {
+                ...mockConfig,
+                enableApiProxy: true,
+                openaiApiKey: 'sk-test-key',
+                envAll: true,
+                guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
+              };
+              const result = generateDockerCompose(
+                configWithProxy,
+                mockNetworkConfigWithProxy,
+              );
+              const agentEnv = result.services.agent.environment as Record<string, string>;
+              const proxyEnv = result.services['api-proxy'].environment as Record<string, string>;
+
+              expect(agentEnv.AWF_GUARD_RESULT_FD).toBeUndefined();
+              expect(agentEnv.AWF_GUARD_RESULT_INVOCATION_ID).toBeUndefined();
+              expect(proxyEnv.AWF_GUARD_RESULT_FD).toBeUndefined();
+              expect(proxyEnv.AWF_GUARD_RESULT_INVOCATION_ID)
+                .toBe('123e4567-e89b-42d3-a456-426614174000');
+            });
+          });
+        });
       });
 
       it('should not leak CODEX_API_KEY to agent when api-proxy is enabled with envAll', () => {

@@ -44,6 +44,7 @@ import * as enclaveGateway from '../enclave/gateway';
 import * as enclaveGithubGateway from '../enclave/github-gateway';
 import * as externalRuntimeResolver from '../external-runtime-backend-resolver';
 import { MAIN_ACTION_STUB_CONFIG, setupMainActionTestHarness } from './main-action.test-utils';
+import { GUARD_RESULT_FD_ENV } from '../guard-result';
 
 const {
   mkdirSync: mockMkdirSync,
@@ -127,6 +128,22 @@ describe('createMainAction', () => {
         expect.anything(),
       );
     });
+  });
+
+  it('rejects an invalid guard-result FD before validation or agent launch', async () => {
+    process.env[GUARD_RESULT_FD_ENV] = 'not-a-descriptor';
+    const action = createMainAction(getOptionValueSource);
+
+    try {
+      await expect(action(['echo hello'], {})).rejects.toThrow('process.exit: 1');
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(`Invalid ${GUARD_RESULT_FD_ENV}`),
+      );
+      expect(mockedValidateOptions.validateOptions).not.toHaveBeenCalled();
+      expect(mockedCliWorkflow.runMainWorkflow).not.toHaveBeenCalled();
+    } finally {
+      delete process.env[GUARD_RESULT_FD_ENV];
+    }
   });
 
   describe('when --reflect is used with a command', () => {
@@ -771,6 +788,7 @@ describe('createMainAction', () => {
         ...MAIN_ACTION_STUB_CONFIG,
         agentCommand: `agent --token ${secretValue}`,
         openaiApiKey: 'sk-secret',
+        guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
       } as unknown as import('../types').WrapperConfig;
       mockedRedactSecrets.redactSecrets.mockImplementation((s: string) =>
         s.replace(secretValue, '[REDACTED]')
@@ -779,6 +797,7 @@ describe('createMainAction', () => {
       const redacted = testHelpers.redactConfigForLogging(configWithSecrets);
 
       expect(redacted).not.toHaveProperty('openaiApiKey');
+      expect(redacted).not.toHaveProperty('guardResultInvocationId');
       expect(redacted.agentCommand).toContain('[REDACTED]');
       expect(redacted.agentCommand).not.toContain(secretValue);
     });

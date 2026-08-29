@@ -42,6 +42,12 @@ import {
   shutdownEnclaveGithubCliProxy,
 } from '../enclave/github-gateway';
 import type { WrapperConfig } from '../types';
+import {
+  assertGuardResultTrustBoundary,
+  createGuardResultSinkFromEnvironment,
+  GuardResultReporter,
+  type GuardResultSink,
+} from '../guard-result';
 
 const SENSITIVE_CONFIG_KEYS = new Set([
   'openaiApiKey',
@@ -53,6 +59,8 @@ const SENSITIVE_CONFIG_KEYS = new Set([
   'githubToken',
   // Secret-derived allowlist entries must not appear in logs or the audit artifact.
   'sensitiveAllowedDomains',
+  // Internal, non-secret binding material is intentionally absent from logs.
+  'guardResultInvocationId',
 ]);
 
 const REFLECT_COMMAND = 'curl --fail --silent --show-error --noproxy "*" http://api-proxy:10000/reflect';
@@ -250,6 +258,16 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
     process.exit(1);
   }
 
+  let guardResultSink: GuardResultSink | undefined;
+  try {
+    guardResultSink = createGuardResultSinkFromEnvironment();
+    await guardResultSink?.ready();
+  } catch (error) {
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+    return;
+  }
+
   // Command argument handling:
   //
   // SINGLE ARGUMENT (complete shell command):
@@ -285,6 +303,21 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
   // Validate all options and assemble the config.
   // Calls process.exit(1) on any validation failure.
   const config = validateOptions(options as Record<string, unknown>, agentCommand);
+  let guardResultReporter: GuardResultReporter | undefined;
+  try {
+    if (guardResultSink) {
+      assertGuardResultTrustBoundary(config);
+      guardResultReporter = new GuardResultReporter(config, guardResultSink);
+    }
+  } catch (error) {
+    await guardResultSink?.closeWithoutResult();
+    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+    return;
+  }
+  if (guardResultReporter) {
+    config.guardResultInvocationId = guardResultReporter.invocationId;
+  }
   if (reflect) {
     config.additionalEnv = {
       ...config.additionalEnv,
@@ -339,6 +372,8 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
       () => containersStarted,
       () => hostIptablesSetup,
     )();
+    guardResultReporter?.markWorkflowFailure();
+    await guardResultReporter?.emitFailure();
     console.error('Process exiting with code: 1');
     process.exit(1);
     return;
@@ -419,6 +454,7 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
         onContainersStarted: () => {
           containersStarted = true;
         },
+        guardResultReporter,
       }
     );
 
@@ -426,7 +462,17 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
     process.exit(exitCode);
   } catch (error) {
     logger.error('Fatal error:', error);
-    await performCleanup();
+    try {
+      await performCleanup();
+    } catch (cleanupError) {
+      guardResultReporter?.markCleanupFailed();
+      logger.error('Cleanup failed:', cleanupError);
+    }
+    try {
+      await guardResultReporter?.emitFailure();
+    } catch (guardResultError) {
+      logger.error('Failed to emit AWF guard result:', guardResultError);
+    }
     console.error(`Process exiting with code: 1`);
     process.exit(1);
   }

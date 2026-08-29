@@ -6,6 +6,7 @@ import { CLI_PROXY_IP, DOH_PROXY_IP, SQUID_IP, API_PROXY_IP } from './host-iptab
 import { buildInternalServiceHosts } from './services/internal-service-hosts';
 import { TOPOLOGY_NETWORK_NAME, getTopologyContainerIps, patchComposeWithTopologyHosts } from './topology';
 import { validateEnclavesConfig } from './enclave/preflight';
+import type { GuardResultLifecycle } from './guard-result';
 
 /**
  * Dependencies injected into the main workflow.
@@ -69,6 +70,7 @@ interface WorkflowLogger {
 interface WorkflowOptions extends WorkflowCallbacks {
   logger: WorkflowLogger;
   performCleanup: () => Promise<void>;
+  guardResultReporter?: GuardResultLifecycle;
 }
 
 /**
@@ -80,7 +82,13 @@ export async function runMainWorkflow(
   dependencies: WorkflowDependencies,
   options: WorkflowOptions
 ): Promise<number> {
-  const { logger, performCleanup, onHostIptablesSetup, onContainersStarted } = options;
+  const {
+    logger,
+    performCleanup,
+    guardResultReporter,
+    onHostIptablesSetup,
+    onContainersStarted,
+  } = options;
 
   const enclaveErrors = validateEnclavesConfig(config);
   if (enclaveErrors.length > 0) {
@@ -243,6 +251,10 @@ export async function runMainWorkflow(
     // cleanup (stopContainers / docker compose down -v) will tear them down
     // instead of leaving orphaned containers and networks.
     onContainersStarted?.();
+    await guardResultReporter?.captureBeforeCleanup(
+      config.workDir,
+      'startup_failure',
+    );
 
     // Collect diagnostics for startup failures before containers are torn down.
     // Must happen before performCleanup() / stopContainers() destroys them.
@@ -260,7 +272,14 @@ export async function runMainWorkflow(
   // Step 3: Wait for agent to complete
   const result = await dependencies.runAgentCommand(config.workDir, config.allowedDomains, config.proxyLogsDir, config.agentTimeout);
 
-  // Step 3.5: Collect diagnostic logs before containers are stopped
+  // Step 3.5: Snapshot authoritative proxy state before any teardown.
+  await guardResultReporter?.captureBeforeCleanup(
+    config.workDir,
+    'post_agent',
+    result.exitCode,
+  );
+
+  // Step 3.6: Collect diagnostic logs before containers are stopped
   // Must run BEFORE performCleanup() which calls docker compose down -v.
   if (config.diagnosticLogs && result.exitCode !== 0 && dependencies.collectDiagnosticLogs) {
     try {
@@ -271,7 +290,13 @@ export async function runMainWorkflow(
   }
 
   // Step 4: Cleanup (logs will be preserved automatically if they exist)
-  await performCleanup();
+  try {
+    await performCleanup();
+  } catch (error) {
+    guardResultReporter?.markCleanupFailed();
+    throw error;
+  }
+  await guardResultReporter?.emitAfterCleanup();
 
   if (result.exitCode === 0) {
     logger.success('Command completed successfully');

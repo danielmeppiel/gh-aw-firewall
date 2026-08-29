@@ -1,0 +1,897 @@
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import { spawn, type ChildProcess } from 'child_process';
+import type { WrapperConfig } from './types';
+import { GUARDED_PIPE_BUF_BYTES } from './guard-result-pipe-write';
+import { INTERNAL_GUARD_RESULT_WRITER_ARG } from './guard-result-writer';
+
+export const GUARD_RESULT_FD_ENV = 'AWF_GUARD_RESULT_FD';
+export const GUARD_RESULT_SCHEMA_VERSION = 1;
+export const GUARD_RESULT_MAX_BYTES = GUARDED_PIPE_BUF_BYTES;
+
+const REFLECT_MAX_BYTES = 1024 * 1024;
+const REFLECT_TIMEOUT_MS = 5000;
+const MAX_SNAPSHOT_AGE_MS = 30_000;
+const MAX_CLOCK_SKEW_MS = 5000;
+const HARD_CAP_AI_CREDITS = 10_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_.:/+-]+$/;
+
+export type GuardResultClassification =
+  | 'local_guard_rejection'
+  | 'upstream_http_403'
+  | 'below_limit'
+  | 'limit_not_configured'
+  | 'indeterminate';
+
+export type GuardResultFailureReason =
+  | 'api_proxy_disabled'
+  | 'proxy_startup_failure'
+  | 'container_startup_failure'
+  | 'proxy_reflect_unavailable'
+  | 'missing_proxy_state'
+  | 'malformed_proxy_reflect'
+  | 'stale_proxy_reflect'
+  | 'workflow_failure'
+  | 'other_local_guard'
+  | 'threshold_reached_without_rejection'
+  | 'guard_rejection_without_agent_failure';
+
+type CleanupStatus = 'succeeded' | 'failed';
+export type GuardResultCapturePhase = 'post_agent' | 'startup_failure';
+
+interface InvocationIdentity {
+  id: string;
+  github_run_id: string | null;
+  github_run_attempt: string | null;
+}
+
+interface ProxyEventBase {
+  event_id: string;
+  sequence: number;
+  occurred_at: string;
+  kind: 'local_guard' | 'upstream_response';
+  status_code: number;
+  provider: string;
+  request_id: string | null;
+}
+
+interface LocalGuardEvent extends ProxyEventBase {
+  kind: 'local_guard';
+  type: string;
+  total_ai_credits?: number;
+  max_ai_credits?: number;
+  hard_cap?: boolean;
+}
+
+interface UpstreamEvent extends ProxyEventBase {
+  kind: 'upstream_response';
+}
+
+type TerminalEvent = LocalGuardEvent | UpstreamEvent;
+
+interface ProxyEvidence {
+  invocationTelemetry: {
+    githubRunId: string | null;
+    githubRunAttempt: string | null;
+  };
+  proxy: {
+    instanceId: string;
+    startedAt: string;
+    version: string;
+    snapshotAt: string;
+    snapshotAgeMs: number;
+  };
+  aiCredits: {
+    total: number;
+    configuredMax: number | null;
+    effectiveMax: number;
+    hardCap: number;
+  };
+  lastTerminalEvent: TerminalEvent | null;
+  localGuardCount: number;
+  upstreamHttp403Count: number;
+  lastAiCreditsLimit: LocalGuardEvent | null;
+  lastUpstreamHttp403: UpstreamEvent | null;
+}
+
+interface CaptureSuccess {
+  ok: true;
+  evidence: ProxyEvidence;
+}
+
+interface CaptureFailure {
+  ok: false;
+  reason: GuardResultFailureReason;
+}
+
+type CaptureResult = CaptureSuccess | CaptureFailure;
+
+export interface GuardResultRecord {
+  schema_version: 1;
+  result_type: 'awf_guard_result';
+  classification: GuardResultClassification;
+  reason: string;
+  invocation: InvocationIdentity;
+  agent_exit_code: number | null;
+  cleanup: {
+    status: CleanupStatus;
+  };
+  captured_at: string | null;
+  emitted_at: string;
+  proxy: {
+    instance_id: string;
+    version: string;
+    started_at: string;
+    snapshot_at: string;
+    snapshot_age_ms: number;
+  } | null;
+  ai_credits: {
+    total: number;
+    configured_max: number | null;
+    effective_max: number;
+    hard_cap: number;
+  } | null;
+  terminal_event: TerminalEvent | null;
+  local_guard_rejections: number | null;
+  upstream_http_403: {
+    count: number;
+    last: UpstreamEvent | null;
+  } | null;
+}
+
+export interface GuardResultSink {
+  readonly invocationId: string;
+  ready(): Promise<void>;
+  emit(record: GuardResultRecord): Promise<void>;
+  closeWithoutResult(): Promise<void>;
+}
+
+export interface GuardResultLifecycle {
+  captureBeforeCleanup(
+    workDir: string,
+    phase: GuardResultCapturePhase,
+    agentExitCode?: number | null,
+  ): Promise<void>;
+  markCleanupFailed(): void;
+  emitAfterCleanup(): Promise<void>;
+}
+
+interface FdValidationDependencies {
+  fstatSync: (fd: number) => Pick<fs.Stats, 'isFIFO'>;
+  readlinkSync: (targetPath: string) => string | Buffer;
+}
+
+interface SinkDependencies extends FdValidationDependencies {
+  closeSync: (fd: number) => void;
+  randomUUID: () => `${string}-${string}-${string}-${string}-${string}`;
+  spawn: typeof spawn;
+}
+
+interface ReporterDependencies {
+  now: () => Date;
+  readProxyReflect: (workDir: string) => Promise<string>;
+}
+
+const defaultSinkDependencies: SinkDependencies = {
+  fstatSync: (fd) => fs.fstatSync(fd),
+  readlinkSync: (targetPath) => fs.readlinkSync(targetPath),
+  closeSync: fs.closeSync,
+  randomUUID: crypto.randomUUID,
+  spawn,
+};
+
+const REFLECT_SCRIPT = `
+const http = require('http');
+const limit = ${REFLECT_MAX_BYTES};
+const req = http.get({
+  host: '127.0.0.1',
+  port: 10000,
+  path: '/reflect',
+  timeout: ${REFLECT_TIMEOUT_MS - 1000},
+}, (res) => {
+  if (res.statusCode !== 200) process.exit(2);
+  const chunks = [];
+  let size = 0;
+  res.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > limit) {
+      req.destroy();
+      process.exit(3);
+    }
+    chunks.push(chunk);
+  });
+  res.on('end', () => process.stdout.write(Buffer.concat(chunks)));
+});
+req.on('timeout', () => req.destroy(new Error('timeout')));
+req.on('error', () => process.exit(4));
+`.trim();
+
+function optionalTelemetry(value: string | undefined): string | null {
+  const normalized = value?.trim();
+  if (!normalized || normalized.length > 128 || !SAFE_TOKEN_PATTERN.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+function configurationError(message: string): Error {
+  return new Error(`Invalid ${GUARD_RESULT_FD_ENV}: ${message}`);
+}
+
+function isPathAncestorOrSame(ancestor: string, target: string): boolean {
+  const normalized = ancestor.replace(/\/+$/, '') || '/';
+  return normalized === '/'
+    || target === normalized
+    || target.startsWith(`${normalized}/`);
+}
+
+/**
+ * Reject configurations that give the untrusted agent control over the host
+ * process namespace or the Docker daemon that owns the authoritative proxy.
+ */
+export function assertGuardResultTrustBoundary(
+  config: WrapperConfig,
+  environment: NodeJS.ProcessEnv = process.env,
+): void {
+  if (config.enableDind) {
+    throw new Error(
+      'Invalid AWF guard-result configuration: --enable-dind gives the agent control of the proxy container',
+    );
+  }
+
+  let envFileDockerHost: string | undefined;
+  if (config.envFile) {
+    // Load only when the option is present so the core validator remains
+    // independent of unrelated CLI initialization and logging modules.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { readEnvFile } = require('./github-env') as typeof import('./github-env');
+    envFileDockerHost = readEnvFile(config.envFile).DOCKER_HOST?.trim();
+  }
+  const agentDockerHost = config.additionalEnv?.DOCKER_HOST?.trim()
+    || envFileDockerHost
+    || environment.DOCKER_HOST?.trim();
+  if (agentDockerHost) {
+    throw new Error(
+      'Invalid AWF guard-result configuration: DOCKER_HOST passthrough could give the agent control of the proxy container',
+    );
+  }
+
+  const protectedHostPaths = [
+    '/proc',
+    '/var/run/docker.sock',
+    '/run/docker.sock',
+    '/run/containerd/containerd.sock',
+    '/run/podman/podman.sock',
+  ];
+  for (const mount of config.volumeMounts ?? []) {
+    const source = mount.split(':', 1)[0].replace(/\/+$/, '') || '/';
+    if (protectedHostPaths.some((target) => isPathAncestorOrSame(source, target))) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: custom mount source ${source} exposes a protected host control path`,
+      );
+    }
+    let canonicalSource: string;
+    try {
+      canonicalSource = fs.realpathSync(source);
+    } catch {
+      throw new Error(
+        `Invalid AWF guard-result configuration: cannot canonicalize custom mount source ${source}`,
+      );
+    }
+    if (protectedHostPaths.some((target) =>
+      isPathAncestorOrSame(canonicalSource, target))) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: custom mount source ${source} exposes a protected host control path`,
+      );
+    }
+  }
+}
+
+export function validateAnonymousPipeFd(
+  fd: number,
+  dependencies: FdValidationDependencies = defaultSinkDependencies,
+): void {
+  if (!Number.isSafeInteger(fd) || fd < 3) {
+    throw configurationError('expected an inherited descriptor number of 3 or greater');
+  }
+
+  let stats: Pick<fs.Stats, 'isFIFO'>;
+  try {
+    stats = dependencies.fstatSync(fd);
+  } catch {
+    throw configurationError('descriptor is not open');
+  }
+  if (!stats.isFIFO()) {
+    throw configurationError('only an anonymous pipe is accepted; files, sockets, and terminals are rejected');
+  }
+
+  let target: string | Buffer;
+  try {
+    target = dependencies.readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    throw configurationError('anonymous-pipe verification requires Linux /proc');
+  }
+  const normalizedTarget = Buffer.isBuffer(target) ? target.toString('utf8') : target;
+  if (!/^pipe:\[[0-9]+\]$/.test(normalizedTarget)) {
+    throw configurationError('named FIFOs and filesystem-backed descriptors are rejected');
+  }
+}
+
+class AnonymousPipeGuardResultSink implements GuardResultSink {
+  readonly invocationId: string;
+  private readonly writer: ChildProcess;
+  private readonly completion: Promise<{ code: number | null; ack: string }>;
+  private readonly readiness: Promise<void>;
+  private used = false;
+
+  constructor(fd: number, dependencies: SinkDependencies) {
+    validateAnonymousPipeFd(fd, dependencies);
+    this.invocationId = dependencies.randomUUID();
+
+    const packaged = Object.prototype.hasOwnProperty.call(process, 'pkg');
+    const writerArgs = packaged
+      ? [INTERNAL_GUARD_RESULT_WRITER_ARG]
+      : [process.argv[1], INTERNAL_GUARD_RESULT_WRITER_ARG];
+    this.writer = dependencies.spawn(process.execPath, writerArgs, {
+      env: {},
+      stdio: ['pipe', 'pipe', 'pipe', fd],
+    });
+    dependencies.closeSync(fd);
+
+    let ack = '';
+    this.readiness = new Promise((resolve, reject) => {
+      this.writer.stdout?.on('data', (chunk: Buffer) => {
+        ack += chunk.toString('utf8');
+        if (ack.startsWith('ready\n')) resolve();
+      });
+      this.writer.once('error', reject);
+      this.writer.once('close', (code) => {
+        if (!ack.startsWith('ready\n')) {
+          reject(new Error(`AWF guard-result writer exited before readiness (${code ?? 'signal'})`));
+        }
+      });
+    });
+    this.completion = new Promise((resolve, reject) => {
+      this.writer.once('error', reject);
+      this.writer.once('close', (code) => resolve({ code, ack }));
+    });
+  }
+
+  async ready(): Promise<void> {
+    await this.readiness;
+  }
+
+  async emit(record: GuardResultRecord): Promise<void> {
+    if (this.used) {
+      throw new Error('AWF guard-result channel already completed');
+    }
+    this.used = true;
+
+    const payload = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
+    if (payload.length > GUARD_RESULT_MAX_BYTES) {
+      this.writer.stdin?.destroy();
+      throw new Error(`AWF guard-result record exceeds ${GUARD_RESULT_MAX_BYTES}-byte atomic pipe bound`);
+    }
+    if (!this.writer.stdin) {
+      throw new Error('AWF guard-result writer control pipe is unavailable');
+    }
+    this.writer.stdin.end(payload);
+
+    const { code, ack } = await this.completion;
+    if (code !== 0 || ack !== 'ready\nok\n') {
+      throw new Error('AWF guard-result atomic pipe write failed');
+    }
+  }
+
+  async closeWithoutResult(): Promise<void> {
+    if (this.used) return;
+    this.used = true;
+    this.writer.stdin?.end();
+    await this.completion;
+  }
+}
+
+export function createGuardResultSinkFromEnvironment(
+  environment: NodeJS.ProcessEnv = process.env,
+  dependencies: SinkDependencies = defaultSinkDependencies,
+): GuardResultSink | undefined {
+  const rawFd = environment[GUARD_RESULT_FD_ENV];
+  if (rawFd === undefined) {
+    return undefined;
+  }
+
+  delete environment[GUARD_RESULT_FD_ENV];
+  if (!/^[0-9]+$/.test(rawFd)) {
+    throw configurationError('expected a decimal descriptor number');
+  }
+  return new AnonymousPipeGuardResultSink(Number(rawFd), dependencies);
+}
+
+export async function readApiProxyReflect(_workDir: string): Promise<string> {
+  const [
+    { default: execa },
+    { API_PROXY_CONTAINER_NAME },
+    { getLocalDockerEnv },
+  ] = await Promise.all([
+    import('execa'),
+    import('./constants'),
+    import('./docker-host'),
+  ]);
+  const result = await execa(
+    'docker',
+    ['exec', API_PROXY_CONTAINER_NAME, 'node', '-e', REFLECT_SCRIPT],
+    {
+      env: getLocalDockerEnv(),
+      encoding: 'utf8',
+      reject: false,
+      timeout: REFLECT_TIMEOUT_MS,
+      maxBuffer: REFLECT_MAX_BYTES,
+    },
+  );
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error('api-proxy reflect unavailable');
+  }
+  return result.stdout;
+}
+
+const defaultReporterDependencies: ReporterDependencies = {
+  now: () => new Date(),
+  readProxyReflect: readApiProxyReflect,
+};
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown, minimum: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= minimum;
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function nonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseTimestamp(value: unknown): { text: string; time: number } | null {
+  if (typeof value !== 'string') return null;
+  const time = Date.parse(value);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) return null;
+  return { text: value, time };
+}
+
+function safeString(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= maxLength
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function nullableSafeToken(value: unknown, maxLength: number): value is string | null {
+  return value === null
+    || (safeString(value, maxLength) && SAFE_TOKEN_PATTERN.test(value));
+}
+
+function equalNumber(left: number, right: number): boolean {
+  return Math.abs(left - right) <= 0.000001;
+}
+
+function parseTerminalEvent(
+  value: unknown,
+  proxyStartedAt: number,
+  snapshotAt: number,
+): TerminalEvent | null | undefined {
+  if (value === null) return null;
+  if (!isObject(value)
+    || !safeString(value.event_id, 36)
+    || !UUID_PATTERN.test(value.event_id)
+    || !positiveInteger(value.sequence)
+    || !safeString(value.kind, 32)
+    || (value.kind !== 'local_guard' && value.kind !== 'upstream_response')
+    || !positiveInteger(value.status_code)
+    || value.status_code < 100
+    || value.status_code > 599
+    || !safeString(value.provider, 40)
+    || !SAFE_TOKEN_PATTERN.test(value.provider)
+    || !nullableSafeToken(value.request_id, 128)) {
+    return undefined;
+  }
+
+  const occurredAt = parseTimestamp(value.occurred_at);
+  if (!occurredAt || occurredAt.time < proxyStartedAt || occurredAt.time > snapshotAt + MAX_CLOCK_SKEW_MS) {
+    return undefined;
+  }
+
+  const base: ProxyEventBase = {
+    event_id: value.event_id,
+    sequence: value.sequence,
+    occurred_at: occurredAt.text,
+    kind: value.kind,
+    status_code: value.status_code,
+    provider: value.provider,
+    request_id: value.request_id,
+  };
+  if (value.kind === 'upstream_response') {
+    return base as UpstreamEvent;
+  }
+  if (!safeString(value.type, 80) || !SAFE_TOKEN_PATTERN.test(value.type)) {
+    return undefined;
+  }
+
+  const local: LocalGuardEvent = {
+    ...base,
+    kind: 'local_guard',
+    type: value.type,
+  };
+  if (value.type === 'ai_credits_limit_exceeded') {
+    if (!finiteNumber(value.total_ai_credits, 0)
+      || !finiteNumber(value.max_ai_credits, Number.MIN_VALUE)
+      || typeof value.hard_cap !== 'boolean') {
+      return undefined;
+    }
+    local.total_ai_credits = value.total_ai_credits;
+    local.max_ai_credits = value.max_ai_credits;
+    local.hard_cap = value.hard_cap;
+  }
+  return local;
+}
+
+function parseCapture(
+  raw: string,
+  invocationId: string,
+  expectedConfiguredMax: number | null,
+  now: Date,
+): CaptureResult {
+  let reflect: unknown;
+  try {
+    reflect = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  if (!isObject(reflect)) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  if (!isObject(reflect.guard_result) || !isObject(reflect.ai_credits)) {
+    return { ok: false, reason: 'missing_proxy_state' };
+  }
+
+  const guard = reflect.guard_result;
+  const credits = reflect.ai_credits;
+  if (guard.schema_version !== GUARD_RESULT_SCHEMA_VERSION
+    || !isObject(guard.invocation)
+    || !safeString(guard.invocation.id, 36)
+    || !UUID_PATTERN.test(guard.invocation.id)
+    || !nullableSafeToken(guard.invocation.github_run_id, 128)
+    || !nullableSafeToken(guard.invocation.github_run_attempt, 128)
+    || !isObject(guard.proxy)
+    || !safeString(guard.proxy.instance_id, 36)
+    || !UUID_PATTERN.test(guard.proxy.instance_id)
+    || !safeString(guard.proxy.version, 128)
+    || !isObject(guard.local_guard_rejections)
+    || !isObject(guard.local_guard_rejections.by_type)
+    || !isObject(guard.upstream_http_403)
+    || !nonNegativeInteger(guard.local_guard_rejections.count)
+    || !nonNegativeInteger(guard.upstream_http_403.count)
+    || !finiteNumber(credits.total, 0)
+    || !(credits.configured_max === null || finiteNumber(credits.configured_max, Number.MIN_VALUE))
+    || !finiteNumber(credits.effective_max, Number.MIN_VALUE)
+    || credits.hard_cap !== HARD_CAP_AI_CREDITS) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+
+  if (guard.invocation.id !== invocationId
+    || (expectedConfiguredMax === null && credits.configured_max !== null)
+    || (expectedConfiguredMax !== null
+      && (credits.configured_max === null || !equalNumber(credits.configured_max, expectedConfiguredMax)))) {
+    return { ok: false, reason: 'stale_proxy_reflect' };
+  }
+  const expectedEffectiveMax = Math.min(expectedConfiguredMax ?? HARD_CAP_AI_CREDITS, HARD_CAP_AI_CREDITS);
+  if (!equalNumber(credits.effective_max, expectedEffectiveMax)) {
+    return { ok: false, reason: 'stale_proxy_reflect' };
+  }
+
+  let localGuardTypeCount = 0;
+  for (const count of Object.values(guard.local_guard_rejections.by_type)) {
+    if (!nonNegativeInteger(count)) {
+      return { ok: false, reason: 'malformed_proxy_reflect' };
+    }
+    localGuardTypeCount += count;
+  }
+  if (localGuardTypeCount !== guard.local_guard_rejections.count) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+
+  const proxyStartedAt = parseTimestamp(guard.proxy.started_at);
+  const snapshotAt = parseTimestamp(guard.snapshot_at);
+  if (!proxyStartedAt || !snapshotAt || proxyStartedAt.time > snapshotAt.time) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  const snapshotAgeMs = now.getTime() - snapshotAt.time;
+  if (snapshotAgeMs > MAX_SNAPSHOT_AGE_MS || snapshotAgeMs < -MAX_CLOCK_SKEW_MS) {
+    return { ok: false, reason: 'stale_proxy_reflect' };
+  }
+
+  const lastTerminalEvent = parseTerminalEvent(
+    guard.last_terminal_event,
+    proxyStartedAt.time,
+    snapshotAt.time,
+  );
+  const lastLocalGuard = parseTerminalEvent(
+    guard.local_guard_rejections.last,
+    proxyStartedAt.time,
+    snapshotAt.time,
+  );
+  const lastAiCreditsLimit = parseTerminalEvent(
+    guard.local_guard_rejections.last_ai_credits_limit_exceeded,
+    proxyStartedAt.time,
+    snapshotAt.time,
+  );
+  const lastUpstreamHttp403 = parseTerminalEvent(
+    guard.upstream_http_403.last,
+    proxyStartedAt.time,
+    snapshotAt.time,
+  );
+  if (lastTerminalEvent === undefined
+    || lastLocalGuard === undefined
+    || lastAiCreditsLimit === undefined
+    || lastUpstreamHttp403 === undefined
+    || (lastLocalGuard !== null && lastLocalGuard.kind !== 'local_guard')
+    || (lastAiCreditsLimit !== null
+      && (lastAiCreditsLimit.kind !== 'local_guard'
+        || lastAiCreditsLimit.type !== 'ai_credits_limit_exceeded'))
+    || (lastUpstreamHttp403 !== null
+      && (lastUpstreamHttp403.kind !== 'upstream_response'
+        || lastUpstreamHttp403.status_code !== 403))
+    || (guard.local_guard_rejections.count === 0) !== (lastLocalGuard === null)
+    || (guard.upstream_http_403.count === 0) !== (lastUpstreamHttp403 === null)) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+
+  if (lastTerminalEvent?.kind === 'local_guard'
+    && lastLocalGuard?.event_id !== lastTerminalEvent.event_id) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  if (lastTerminalEvent?.kind === 'local_guard'
+    && lastTerminalEvent.type === 'ai_credits_limit_exceeded'
+    && (lastAiCreditsLimit === null
+      || lastAiCreditsLimit.event_id !== lastTerminalEvent.event_id)) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  if (lastTerminalEvent?.kind === 'upstream_response'
+    && lastTerminalEvent.status_code === 403
+    && lastUpstreamHttp403?.event_id !== lastTerminalEvent.event_id) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+
+  const aiCreditsEvent = lastAiCreditsLimit as LocalGuardEvent | null;
+  const aiCreditsGuardCount =
+    guard.local_guard_rejections.by_type.ai_credits_limit_exceeded;
+  if ((aiCreditsEvent === null) !== (aiCreditsGuardCount === undefined || aiCreditsGuardCount === 0)) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  if (aiCreditsEvent) {
+    if (aiCreditsEvent.total_ai_credits === undefined
+      || aiCreditsEvent.max_ai_credits === undefined
+      || !equalNumber(aiCreditsEvent.max_ai_credits, credits.effective_max)
+      || aiCreditsEvent.total_ai_credits < aiCreditsEvent.max_ai_credits
+      || credits.total < aiCreditsEvent.total_ai_credits
+      || (lastTerminalEvent?.event_id === aiCreditsEvent.event_id
+        && !equalNumber(aiCreditsEvent.total_ai_credits, credits.total))) {
+      return { ok: false, reason: 'malformed_proxy_reflect' };
+    }
+  }
+
+  return {
+    ok: true,
+    evidence: {
+      invocationTelemetry: {
+        githubRunId: guard.invocation.github_run_id,
+        githubRunAttempt: guard.invocation.github_run_attempt,
+      },
+      proxy: {
+        instanceId: guard.proxy.instance_id,
+        startedAt: proxyStartedAt.text,
+        version: guard.proxy.version,
+        snapshotAt: snapshotAt.text,
+        snapshotAgeMs,
+      },
+      aiCredits: {
+        total: credits.total,
+        configuredMax: credits.configured_max,
+        effectiveMax: credits.effective_max,
+        hardCap: credits.hard_cap,
+      },
+      lastTerminalEvent,
+      localGuardCount: guard.local_guard_rejections.count,
+      upstreamHttp403Count: guard.upstream_http_403.count,
+      lastAiCreditsLimit: aiCreditsEvent,
+      lastUpstreamHttp403: lastUpstreamHttp403 as UpstreamEvent | null,
+    },
+  };
+}
+
+export class GuardResultReporter {
+  readonly invocationId: string;
+  private readonly invocation: InvocationIdentity;
+  private readonly apiProxyEnabled: boolean;
+  private readonly expectedConfiguredMax: number | null;
+  private readonly sink: GuardResultSink;
+  private readonly dependencies: ReporterDependencies;
+  private capture: CaptureResult | undefined;
+  private capturedAt: string | null = null;
+  private agentExitCode: number | null = null;
+  private cleanupStatus: CleanupStatus = 'succeeded';
+  private workflowFailure: GuardResultFailureReason | null = null;
+  private emitted = false;
+
+  constructor(
+    config: WrapperConfig,
+    sink: GuardResultSink,
+    environment: NodeJS.ProcessEnv = process.env,
+    dependencies: ReporterDependencies = defaultReporterDependencies,
+  ) {
+    this.invocationId = sink.invocationId;
+    this.invocation = {
+      id: sink.invocationId,
+      github_run_id: optionalTelemetry(environment.GITHUB_RUN_ID),
+      github_run_attempt: optionalTelemetry(environment.GITHUB_RUN_ATTEMPT),
+    };
+    this.apiProxyEnabled = config.enableApiProxy === true;
+    this.expectedConfiguredMax = config.maxAiCredits ?? null;
+    this.sink = sink;
+    this.dependencies = dependencies;
+  }
+
+  async captureBeforeCleanup(
+    workDir: string,
+    phase: GuardResultCapturePhase,
+    agentExitCode: number | null = null,
+  ): Promise<void> {
+    if (this.capture) return;
+    this.agentExitCode = agentExitCode;
+    this.capturedAt = this.dependencies.now().toISOString();
+
+    if (!this.apiProxyEnabled) {
+      this.capture = { ok: false, reason: 'api_proxy_disabled' };
+    } else {
+      try {
+        const raw = await this.dependencies.readProxyReflect(workDir);
+        this.capture = parseCapture(
+          raw,
+          this.invocationId,
+          this.expectedConfiguredMax,
+          this.dependencies.now(),
+        );
+      } catch {
+        this.capture = {
+          ok: false,
+          reason: phase === 'startup_failure'
+            ? 'proxy_startup_failure'
+            : 'proxy_reflect_unavailable',
+        };
+      }
+    }
+
+    if (phase === 'startup_failure') {
+      this.workflowFailure = !this.capture.ok
+        && this.capture.reason === 'proxy_startup_failure'
+        ? 'proxy_startup_failure'
+        : 'container_startup_failure';
+    }
+  }
+
+  markCleanupFailed(): void {
+    this.cleanupStatus = 'failed';
+  }
+
+  markWorkflowFailure(reason: GuardResultFailureReason = 'workflow_failure'): void {
+    if (!this.workflowFailure) {
+      this.workflowFailure = reason;
+    }
+  }
+
+  async emitAfterCleanup(): Promise<void> {
+    await this.emit();
+  }
+
+  async emitFailure(): Promise<void> {
+    if (!this.capture) {
+      this.markWorkflowFailure();
+    }
+    await this.emit();
+  }
+
+  async closeWithoutResult(): Promise<void> {
+    if (this.emitted) return;
+    this.emitted = true;
+    await this.sink.closeWithoutResult();
+  }
+
+  private classify(): { classification: GuardResultClassification; reason: string } {
+    if (this.workflowFailure) {
+      return { classification: 'indeterminate', reason: this.workflowFailure };
+    }
+    if (!this.capture) {
+      return { classification: 'indeterminate', reason: 'workflow_failure' };
+    }
+    if (!this.capture.ok) {
+      return { classification: 'indeterminate', reason: this.capture.reason };
+    }
+
+    const { evidence } = this.capture;
+    const terminal = evidence.lastTerminalEvent;
+    if (terminal?.kind === 'local_guard') {
+      if (terminal.type !== 'ai_credits_limit_exceeded') {
+        return { classification: 'indeterminate', reason: 'other_local_guard' };
+      }
+      if (this.agentExitCode === null || this.agentExitCode === 0) {
+        return {
+          classification: 'indeterminate',
+          reason: 'guard_rejection_without_agent_failure',
+        };
+      }
+      return {
+        classification: 'local_guard_rejection',
+        reason: 'ai_credits_limit_exceeded',
+      };
+    }
+    if (terminal?.kind === 'upstream_response' && terminal.status_code === 403) {
+      return { classification: 'upstream_http_403', reason: 'upstream_http_403' };
+    }
+    if (evidence.aiCredits.configuredMax === null) {
+      return { classification: 'limit_not_configured', reason: 'limit_not_configured' };
+    }
+    if (evidence.aiCredits.total < evidence.aiCredits.effectiveMax) {
+      return { classification: 'below_limit', reason: 'below_limit' };
+    }
+    return {
+      classification: 'indeterminate',
+      reason: 'threshold_reached_without_rejection',
+    };
+  }
+
+  private buildRecord(): GuardResultRecord {
+    const classification = this.classify();
+    const evidence = this.capture?.ok ? this.capture.evidence : null;
+    return {
+      schema_version: GUARD_RESULT_SCHEMA_VERSION,
+      result_type: 'awf_guard_result',
+      ...classification,
+      invocation: this.invocation,
+      agent_exit_code: this.agentExitCode,
+      cleanup: {
+        status: this.cleanupStatus,
+      },
+      captured_at: this.capturedAt,
+      emitted_at: this.dependencies.now().toISOString(),
+      proxy: evidence ? {
+        instance_id: evidence.proxy.instanceId,
+        version: evidence.proxy.version,
+        started_at: evidence.proxy.startedAt,
+        snapshot_at: evidence.proxy.snapshotAt,
+        snapshot_age_ms: evidence.proxy.snapshotAgeMs,
+      } : null,
+      ai_credits: evidence ? {
+        total: evidence.aiCredits.total,
+        configured_max: evidence.aiCredits.configuredMax,
+        effective_max: evidence.aiCredits.effectiveMax,
+        hard_cap: evidence.aiCredits.hardCap,
+      } : null,
+      terminal_event: evidence?.lastTerminalEvent ?? null,
+      local_guard_rejections: evidence?.localGuardCount ?? null,
+      upstream_http_403: evidence ? {
+        count: evidence.upstreamHttp403Count,
+        last: evidence.lastUpstreamHttp403,
+      } : null,
+    };
+  }
+
+  private async emit(): Promise<void> {
+    if (this.emitted) return;
+    this.emitted = true;
+    await this.sink.emit(this.buildRecord());
+  }
+}

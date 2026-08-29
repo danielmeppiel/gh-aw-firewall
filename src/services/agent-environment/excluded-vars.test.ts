@@ -65,6 +65,8 @@ describe('buildExclusionSet', () => {
       expect(set.has('AWF_PREFLIGHT_BINARY')).toBe(true);
       expect(set.has('AWF_STAGED_RUNNER_BINARY_NAME')).toBe(true);
       expect(set.has('AWF_GEMINI_ENABLED')).toBe(true);
+      expect(set.has('AWF_GUARD_RESULT_FD')).toBe(true);
+      expect(set.has('AWF_GUARD_RESULT_INVOCATION_ID')).toBe(true);
       expect(set.has('MCP_GATEWAY_HOST_DOMAIN')).toBe(true);
     });
 

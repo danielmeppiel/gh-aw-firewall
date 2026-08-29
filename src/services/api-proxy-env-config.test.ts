@@ -360,6 +360,17 @@ describe('buildRateLimitEnv', () => {
     expect(env.AWF_MAX_AI_CREDITS).toBe('1.25');
   });
 
+  it('passes only the non-secret guard invocation binding to api-proxy', () => {
+    const env = buildApiProxyBaseEnv({
+      ...baseConfig,
+      workDir: '/tmp/awf-test',
+      guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
+    }, networkConfig);
+    expect(env.AWF_GUARD_RESULT_INVOCATION_ID)
+      .toBe('123e4567-e89b-42d3-a456-426614174000');
+    expect(env.AWF_GUARD_RESULT_FD).toBeUndefined();
+  });
+
   it('sets AWF_API_PROXY_PROVIDERS when provider pricing overlays are configured', () => {
     const providers = {
       anthropic: {

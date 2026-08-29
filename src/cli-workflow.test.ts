@@ -209,6 +209,63 @@ describe('runMainWorkflow', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
+  it('captures proxy evidence before cleanup and emits only after cleanup', async () => {
+    const callOrder: string[] = [];
+    const dependencies = createOrderedWorkflowDependencies(callOrder, 86);
+    const workflowOptions = createOrderedWorkflowOptions(callOrder, {
+      guardResultReporter: {
+        captureBeforeCleanup: jest.fn().mockImplementation(async () => {
+          callOrder.push('captureGuardResult');
+        }),
+        markCleanupFailed: jest.fn(),
+        emitAfterCleanup: jest.fn().mockImplementation(async () => {
+          callOrder.push('emitGuardResult');
+        }),
+      },
+    });
+
+    await expect(runMainWorkflow(baseConfig, dependencies, workflowOptions))
+      .resolves.toBe(86);
+
+    expect(callOrder).toEqual([
+      'ensureFirewallNetwork',
+      'setupHostIptables',
+      'writeConfigs',
+      'startContainers',
+      'runAgentCommand',
+      'captureGuardResult',
+      'performCleanup',
+      'emitGuardResult',
+    ]);
+    expect(workflowOptions.guardResultReporter?.captureBeforeCleanup)
+      .toHaveBeenCalledWith(baseConfig.workDir, 'post_agent', 86);
+  });
+
+  it('retains captured evidence and marks cleanup failure without emitting success', async () => {
+    const cleanupError = new Error('compose teardown failed');
+    const guardResultReporter = {
+      captureBeforeCleanup: jest.fn().mockResolvedValue(undefined),
+      markCleanupFailed: jest.fn(),
+      emitAfterCleanup: jest.fn(),
+    };
+
+    await expect(runMainWorkflow(
+      baseConfig,
+      createWorkflowDependencies({
+        runAgentCommand: jest.fn().mockResolvedValue({ exitCode: 1 }),
+      }),
+      createWorkflowOptions({
+        performCleanup: jest.fn().mockRejectedValue(cleanupError),
+        guardResultReporter,
+      }),
+    )).rejects.toBe(cleanupError);
+
+    expect(guardResultReporter.captureBeforeCleanup)
+      .toHaveBeenCalledWith(baseConfig.workDir, 'post_agent', 1);
+    expect(guardResultReporter.markCleanupFailed).toHaveBeenCalledTimes(1);
+    expect(guardResultReporter.emitAfterCleanup).not.toHaveBeenCalled();
+  });
+
   it('skips host network setup and iptables in network-isolation mode', async () => {
     const callOrder: string[] = [];
     const dependencies = {
@@ -631,6 +688,27 @@ describe('runMainWorkflow', () => {
 
     expect(collectDiagnosticLogs).toHaveBeenCalledWith(configWithDiagnostics.workDir);
     expect(dependencies.runAgentCommand).not.toHaveBeenCalled();
+  });
+
+  it('attempts a startup-failure proxy snapshot before caller-owned teardown', async () => {
+    const startError = new Error('awf-api-proxy failed to start');
+    const guardResultReporter = {
+      captureBeforeCleanup: jest.fn().mockResolvedValue(undefined),
+      markCleanupFailed: jest.fn(),
+      emitAfterCleanup: jest.fn(),
+    };
+
+    await expect(runMainWorkflow(
+      baseConfig,
+      createWorkflowDependencies({
+        startContainers: jest.fn().mockRejectedValue(startError),
+      }),
+      createWorkflowOptions({ guardResultReporter }),
+    )).rejects.toBe(startError);
+
+    expect(guardResultReporter.captureBeforeCleanup)
+      .toHaveBeenCalledWith(baseConfig.workDir, 'startup_failure');
+    expect(guardResultReporter.emitAfterCleanup).not.toHaveBeenCalled();
   });
 
   it('does not call collectDiagnosticLogs on startContainers failure when diagnosticLogs is disabled', async () => {

@@ -1,0 +1,499 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import {
+  assertGuardResultTrustBoundary,
+  createGuardResultSinkFromEnvironment,
+  GUARD_RESULT_FD_ENV,
+  GuardResultReporter,
+  type GuardResultRecord,
+  type GuardResultSink,
+  validateAnonymousPipeFd,
+} from './guard-result';
+import type { WrapperConfig } from './types';
+
+const NOW = new Date('2026-08-28T12:00:00.000Z');
+const INVOCATION_ID = '123e4567-e89b-42d3-a456-426614174000';
+const PROXY_ID = '223e4567-e89b-42d3-a456-426614174000';
+const LOCAL_EVENT_ID = '323e4567-e89b-42d3-a456-426614174000';
+const UPSTREAM_EVENT_ID = '423e4567-e89b-42d3-a456-426614174000';
+const SUCCESS_EVENT_ID = '523e4567-e89b-42d3-a456-426614174000';
+
+class MemorySink implements GuardResultSink {
+  readonly records: GuardResultRecord[] = [];
+  closedWithoutResult = false;
+
+  constructor(readonly invocationId = INVOCATION_ID) {}
+
+  async ready(): Promise<void> {}
+
+  async emit(record: GuardResultRecord): Promise<void> {
+    this.records.push(record);
+  }
+
+  async closeWithoutResult(): Promise<void> {
+    this.closedWithoutResult = true;
+  }
+}
+
+function config(overrides: Partial<WrapperConfig> = {}): WrapperConfig {
+  return {
+    allowedDomains: [],
+    enableApiProxy: true,
+    maxAiCredits: 1,
+    ...overrides,
+  } as WrapperConfig;
+}
+
+function localCreditEvent(sequence = 1, total = 1.25) {
+  return {
+    event_id: LOCAL_EVENT_ID,
+    sequence,
+    occurred_at: '2026-08-28T11:59:55.000Z',
+    kind: 'local_guard',
+    type: 'ai_credits_limit_exceeded',
+    status_code: 403,
+    provider: 'copilot',
+    request_id: 'client-request-id',
+    total_ai_credits: total,
+    max_ai_credits: 1,
+    hard_cap: false,
+  };
+}
+
+function upstreamEvent(
+  statusCode = 403,
+  sequence = 1,
+  eventId = UPSTREAM_EVENT_ID,
+) {
+  return {
+    event_id: eventId,
+    sequence,
+    occurred_at: '2026-08-28T11:59:56.000Z',
+    kind: 'upstream_response',
+    status_code: statusCode,
+    provider: 'copilot',
+    request_id: 'upstream-request-id',
+  };
+}
+
+interface ReflectOptions {
+  invocationId?: string;
+  githubRunId?: string | null;
+  githubRunAttempt?: string | null;
+  snapshotAt?: string;
+  total?: number;
+  configuredMax?: number | null;
+  effectiveMax?: number;
+  terminal?: ReturnType<typeof localCreditEvent> | ReturnType<typeof upstreamEvent> | null;
+  localEvent?: ReturnType<typeof localCreditEvent> | null;
+  upstream403Event?: ReturnType<typeof upstreamEvent> | null;
+}
+
+function reflectJson(options: ReflectOptions = {}): string {
+  const localEvent = options.localEvent ?? (
+    options.terminal?.kind === 'local_guard'
+      ? options.terminal as ReturnType<typeof localCreditEvent>
+      : null
+  );
+  const upstream403Event = options.upstream403Event ?? (
+    options.terminal?.kind === 'upstream_response' && options.terminal.status_code === 403
+      ? options.terminal as ReturnType<typeof upstreamEvent>
+      : null
+  );
+  const configuredMax = options.configuredMax === undefined ? 1 : options.configuredMax;
+  const effectiveMax = options.effectiveMax
+    ?? Math.min(configuredMax ?? 10_000, 10_000);
+  return JSON.stringify({
+    endpoints: [],
+    ai_credits: {
+      total: options.total ?? (localEvent?.total_ai_credits || 0.25),
+      configured_max: configuredMax,
+      effective_max: effectiveMax,
+      hard_cap: 10_000,
+      by_model: {},
+    },
+    guard_result: {
+      schema_version: 1,
+      invocation: {
+        id: options.invocationId ?? INVOCATION_ID,
+        github_run_id: options.githubRunId ?? '100',
+        github_run_attempt: options.githubRunAttempt ?? '1',
+      },
+      proxy: {
+        instance_id: PROXY_ID,
+        started_at: '2026-08-28T11:00:00.000Z',
+        version: '0.23.1-test',
+      },
+      snapshot_at: options.snapshotAt ?? NOW.toISOString(),
+      last_terminal_event: options.terminal ?? null,
+      local_guard_rejections: {
+        count: localEvent ? 1 : 0,
+        by_type: localEvent ? { ai_credits_limit_exceeded: 1 } : {},
+        last: localEvent,
+        last_ai_credits_limit_exceeded: localEvent,
+      },
+      upstream_http_403: {
+        count: upstream403Event ? 1 : 0,
+        last: upstream403Event,
+      },
+    },
+  });
+}
+
+function reflectWithSchemaVersion(schemaVersion: number): string {
+  const reflect = JSON.parse(reflectJson()) as {
+    guard_result: Record<string, unknown>;
+  };
+  reflect.guard_result.schema_version = schemaVersion;
+  return JSON.stringify(reflect);
+}
+
+function reporter(
+  sink: MemorySink,
+  rawReflect: string | Promise<string>,
+  configOverrides: Partial<WrapperConfig> = {},
+  environment: NodeJS.ProcessEnv = {
+    GITHUB_RUN_ID: '100',
+    GITHUB_RUN_ATTEMPT: '1',
+  },
+): GuardResultReporter {
+  return new GuardResultReporter(
+    config(configOverrides),
+    sink,
+    environment,
+    {
+      now: () => NOW,
+      readProxyReflect: async () => rawReflect,
+    },
+  );
+}
+
+describe('GuardResultReporter', () => {
+  it('classifies the terminal local guard despite an unrelated prior upstream 403', async () => {
+    const sink = new MemorySink();
+    const prior403 = upstreamEvent(403, 1);
+    const terminalGuard = localCreditEvent(2);
+    const instance = reporter(sink, reflectJson({
+      terminal: terminalGuard,
+      localEvent: terminalGuard,
+      upstream403Event: prior403,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records).toHaveLength(1);
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'local_guard_rejection',
+      reason: 'ai_credits_limit_exceeded',
+      agent_exit_code: 1,
+      cleanup: { status: 'succeeded' },
+      terminal_event: expect.objectContaining({
+        event_id: LOCAL_EVENT_ID,
+        sequence: 2,
+      }),
+    }));
+    expect(sink.records[0].upstream_http_403).toEqual(expect.objectContaining({
+      count: 1,
+    }));
+  });
+
+  it('classifies a terminal genuine upstream 403 even when credits exceed max', async () => {
+    const sink = new MemorySink();
+    const upstream403 = upstreamEvent();
+    const instance = reporter(sink, reflectJson({
+      terminal: upstream403,
+      upstream403Event: upstream403,
+      total: 2,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 77);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'upstream_http_403',
+      reason: 'upstream_http_403',
+      terminal_event: expect.objectContaining({
+        kind: 'upstream_response',
+        status_code: 403,
+      }),
+    }));
+  });
+
+  it('does not authorize a reserved exit or forged mounted-file content', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson({ total: 0.2 }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 86);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'below_limit',
+      reason: 'below_limit',
+      agent_exit_code: 86,
+      terminal_event: null,
+    }));
+    expect(JSON.stringify(sink.records[0])).not.toContain('agent-forged-guard');
+  });
+
+  it('fails closed when the threshold is reached without a terminal guard decision', async () => {
+    const priorGuard = localCreditEvent(1, 1.25);
+    const laterSuccess = upstreamEvent(200, 2, SUCCESS_EVENT_ID);
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson({
+      terminal: laterSuccess,
+      localEvent: priorGuard,
+      total: 1.5,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'threshold_reached_without_rejection',
+    }));
+  });
+
+  it.each([
+    ['missing guard state', JSON.stringify({ ai_credits: {} }), 'missing_proxy_state'],
+    ['malformed JSON', '{not-json', 'malformed_proxy_reflect'],
+    [
+      'unsupported schema',
+      reflectWithSchemaVersion(2),
+      'malformed_proxy_reflect',
+    ],
+    ['stale invocation', reflectJson({ invocationId: PROXY_ID }), 'stale_proxy_reflect'],
+    [
+      'stale timestamp',
+      reflectJson({ snapshotAt: '2026-08-28T11:00:00.000Z' }),
+      'stale_proxy_reflect',
+    ],
+  ])('fails closed for %s', async (_name, raw, expectedReason) => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, raw);
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: expectedReason,
+      proxy: null,
+    }));
+  });
+
+  it('distinguishes proxy startup failure from post-run unavailability', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, Promise.reject(new Error('container missing')));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'startup_failure');
+    await instance.emitFailure();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'proxy_startup_failure',
+      agent_exit_code: null,
+    }));
+  });
+
+  it('retains authentic evidence while marking cleanup failure', async () => {
+    const sink = new MemorySink();
+    const terminalGuard = localCreditEvent();
+    const instance = reporter(sink, reflectJson({
+      terminal: terminalGuard,
+      localEvent: terminalGuard,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    instance.markCleanupFailed();
+    await instance.emitFailure();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'local_guard_rejection',
+      reason: 'ai_credits_limit_exceeded',
+      cleanup: { status: 'failed' },
+    }));
+  });
+
+  it('treats run and attempt IDs as telemetry rather than authorization', async () => {
+    const terminalGuard = localCreditEvent();
+    const sink = new MemorySink();
+    const instance = reporter(
+      sink,
+      reflectJson({
+        terminal: terminalGuard,
+        localEvent: terminalGuard,
+        githubRunId: 'different-run-telemetry',
+        githubRunAttempt: '99',
+      }),
+      {},
+      {
+        GITHUB_RUN_ID: '100',
+        GITHUB_RUN_ATTEMPT: '2',
+      },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0].classification).toBe('local_guard_rejection');
+    expect(sink.records[0].invocation).toEqual({
+      id: INVOCATION_ID,
+      github_run_id: '100',
+      github_run_attempt: '2',
+    });
+  });
+
+  it('isolates concurrent attempts with distinct invocation bindings', async () => {
+    const firstSink = new MemorySink(INVOCATION_ID);
+    const secondId = '623e4567-e89b-42d3-a456-426614174000';
+    const secondSink = new MemorySink(secondId);
+    const first = reporter(firstSink, reflectJson());
+    const second = reporter(secondSink, reflectJson());
+
+    await Promise.all([
+      first.captureBeforeCleanup('/tmp/awf-first', 'post_agent', 1),
+      second.captureBeforeCleanup('/tmp/awf-second', 'post_agent', 1),
+    ]);
+    await Promise.all([first.emitAfterCleanup(), second.emitAfterCleanup()]);
+
+    expect(firstSink.records[0].classification).toBe('below_limit');
+    expect(secondSink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'stale_proxy_reflect',
+    }));
+  });
+
+  it('reports an explicitly disabled proxy without changing the normal exit', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson(), {
+      enableApiProxy: false,
+      maxAiCredits: undefined,
+    });
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 42);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'api_proxy_disabled',
+      agent_exit_code: 42,
+    }));
+  });
+});
+
+describe('anonymous guard-result FD validation', () => {
+  it('is absent by default and rejects malformed supplied descriptors', () => {
+    expect(createGuardResultSinkFromEnvironment({})).toBeUndefined();
+
+    const environment: NodeJS.ProcessEnv = {
+      [GUARD_RESULT_FD_ENV]: 'not-a-descriptor',
+    };
+    expect(() => createGuardResultSinkFromEnvironment(environment))
+      .toThrow(`Invalid ${GUARD_RESULT_FD_ENV}`);
+    expect(environment[GUARD_RESULT_FD_ENV]).toBeUndefined();
+  });
+
+  it('does not start a writer or emit a record for an invalid supplied FD', () => {
+    const spawn = jest.fn();
+    const environment: NodeJS.ProcessEnv = {
+      [GUARD_RESULT_FD_ENV]: '9',
+    };
+
+    expect(() => createGuardResultSinkFromEnvironment(environment, {
+      fstatSync: () => ({ isFIFO: () => false }),
+      readlinkSync: jest.fn(),
+      closeSync: jest.fn(),
+      randomUUID: () => INVOCATION_ID,
+      spawn,
+    })).toThrow('only an anonymous pipe is accepted');
+    expect(spawn).not.toHaveBeenCalled();
+    expect(environment[GUARD_RESULT_FD_ENV]).toBeUndefined();
+  });
+
+  describe('guard-result trust boundary', () => {
+    it('rejects Docker daemon access by flag, network endpoint, or custom socket mount', () => {
+      expect(() => assertGuardResultTrustBoundary(config({ enableDind: true }), {}))
+        .toThrow('--enable-dind');
+      expect(() => assertGuardResultTrustBoundary(config(), {
+        DOCKER_HOST: 'tcp://host.docker.internal:2375',
+      })).toThrow('DOCKER_HOST passthrough');
+      expect(() => assertGuardResultTrustBoundary(config({
+        volumeMounts: ['/var/run:/host-run:ro'],
+      }), {})).toThrow('protected host control path');
+    });
+
+    it('rejects host procfs mounts that could address another process descriptor', () => {
+      expect(() => assertGuardResultTrustBoundary(config({
+        volumeMounts: ['/proc:/host-proc:ro'],
+      }), {})).toThrow('protected host control path');
+      expect(() => assertGuardResultTrustBoundary(config({
+        volumeMounts: ['/:/host-root:ro'],
+      }), {})).toThrow('protected host control path');
+    });
+
+    it('canonicalizes custom mount symlinks before trust-boundary checks', () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-guard-mount-'));
+      const rootLink = path.join(directory, 'host-root');
+      fs.symlinkSync('/', rootLink);
+      try {
+        expect(() => assertGuardResultTrustBoundary(config({
+          volumeMounts: [`${rootLink}:/host-root:ro`],
+        }), {})).toThrow('protected host control path');
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('allows ordinary mounted output paths because they cannot address the pipe', () => {
+      expect(() => assertGuardResultTrustBoundary(config({
+        volumeMounts: [
+          `${os.tmpdir()}:/tmp/gh-aw:rw`,
+          `${process.cwd()}:/workspace:rw`,
+        ],
+      }), {})).not.toThrow();
+    });
+  });
+
+  it('rejects a precreated regular file and a symlink opened to that file', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-guard-fd-'));
+    const target = path.join(directory, 'attacker-target');
+    const link = path.join(directory, 'attacker-link');
+    fs.writeFileSync(target, 'agent-forged-guard');
+    fs.symlinkSync(target, link);
+    const targetFd = fs.openSync(target, 'w');
+    const linkFd = fs.openSync(link, 'w');
+
+    try {
+      expect(() => validateAnonymousPipeFd(targetFd))
+        .toThrow('only an anonymous pipe is accepted');
+      expect(() => validateAnonymousPipeFd(linkFd))
+        .toThrow('only an anonymous pipe is accepted');
+    } finally {
+      fs.closeSync(targetFd);
+      fs.closeSync(linkFd);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts only a Linux anonymous pipe target', () => {
+    const dependencies = {
+      fstatSync: jest.fn(() => ({ isFIFO: () => true } as fs.Stats)),
+      readlinkSync: jest.fn(() => 'pipe:[123456]'),
+    };
+
+    expect(() => validateAnonymousPipeFd(3, dependencies)).not.toThrow();
+  });
+
+  it('rejects a named FIFO even though fstat reports FIFO', () => {
+    const dependencies = {
+      fstatSync: jest.fn(() => ({ isFIFO: () => true } as fs.Stats)),
+      readlinkSync: jest.fn(() => '/tmp/gh-aw/attacker-fifo'),
+    };
+
+    expect(() => validateAnonymousPipeFd(3, dependencies))
+      .toThrow('named FIFOs and filesystem-backed descriptors are rejected');
+  });
+});
