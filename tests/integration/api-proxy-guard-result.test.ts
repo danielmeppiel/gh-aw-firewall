@@ -164,28 +164,37 @@ describe('API proxy host guard result', () => {
 
     try {
       for (const outputPath of [target, symlink]) {
-        // The script is constant and receives generated test paths as positional
-        // parameters rather than interpolating them into shell source.
-        // codeql[js/shell-command-constructed-from-input]
-        const result = await execa(
-          'bash',
-          [
-            '-c',
+        const output = await fs.open(outputPath, 'a+');
+        let result: execa.ExecaReturnValue<string>;
+        let observedOutput: string;
+        try {
+          result = await execa(
+            process.execPath,
             [
-              'AWF_GUARD_RESULT_FD=3 node "$1" --allow-domains example.com',
-              '-- "touch $3" 3>>"$2"',
-            ].join(' '),
-            'awf-invalid-guard-fd',
-            awfPath,
-            outputPath,
-            agentMarker,
-          ],
-          { reject: false },
-        );
+              awfPath,
+              '--allow-domains',
+              'example.com',
+              '--',
+              'touch',
+              agentMarker,
+            ],
+            {
+              reject: false,
+              env: {
+                ...process.env,
+                AWF_GUARD_RESULT_FD: '3',
+              },
+              stdio: ['ignore', 'pipe', 'pipe', output.fd],
+            },
+          );
+          observedOutput = await output.readFile({ encoding: 'utf8' });
+        } finally {
+          await output.close();
+        }
 
         expect(result.exitCode).not.toBe(0);
         expect(result.stderr).toContain('only an anonymous pipe is accepted');
-        expect(await fs.readFile(target, 'utf8')).toBe('preexisting-sentinel\n');
+        expect(observedOutput).toBe('preexisting-sentinel\n');
         await expect(fs.stat(agentMarker)).rejects.toThrow();
       }
     } finally {

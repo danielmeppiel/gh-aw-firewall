@@ -20,19 +20,16 @@ describe('writeGuardResultRecord', () => {
   it('uses the Node synchronous write primitive by default', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-pipe-write-'));
     const outputPath = path.join(directory, 'record');
-    const fd = fs.openSync(outputPath, 'w');
+    const fd = fs.openSync(outputPath, 'wx+');
     const payload = Buffer.from('{"schema_version":1}\n');
+    const actual = Buffer.alloc(payload.length);
 
     try {
       writeGuardResultRecord(fd, payload);
-      fs.closeSync(fd);
-      expect(fs.readFileSync(outputPath)).toEqual(payload);
+      expect(fs.readSync(fd, actual, 0, actual.length, 0)).toBe(payload.length);
+      expect(actual).toEqual(payload);
     } finally {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // The successful path already closed the descriptor.
-      }
+      fs.closeSync(fd);
       fs.rmSync(directory, { recursive: true, force: true });
     }
   });
