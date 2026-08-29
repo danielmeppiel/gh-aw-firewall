@@ -215,7 +215,11 @@ describe('API proxy host guard result', () => {
         env: { ...common.env, GITHUB_RUN_ATTEMPT: '1' },
       },
     );
-    expect(spoofOnly.exitCode).toBe(86);
+    if (spoofOnly.exitCode !== 86) {
+      throw new Error(
+        `Spoof-only AWF run exited ${spoofOnly.exitCode}; stderr:\n${spoofOnly.stderr}`,
+      );
+    }
     const spoofOnlyResult = parseSingleGuardResult(spoofOnly);
     expect(spoofOnlyResult).toEqual(expect.objectContaining({
       classification: 'below_limit',
