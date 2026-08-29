@@ -12,6 +12,7 @@
 const metrics = require('./metrics');
 const { logRequest, sanitizeForLog } = require('./logging');
 const { writeBlockedRequestDiag } = require('./blocked-request-diagnostics');
+const { recordLocalGuardRejection } = require('./guard-result-state');
 const { buildCommonGuardChecks } = require('./guards/common-guard-checks');
 const {
   getEffectiveTokenBlockState,
@@ -124,6 +125,13 @@ function sendGuardBlockedResponse(block, {
     request_id: requestId,
     provider,
     ...guardLogFields,
+  });
+  recordLocalGuardRejection({
+    guardType: eventName,
+    requestId,
+    provider,
+    statusCode,
+    guardLogFields,
   });
   otel.endSpan(span, statusCode);
   res.writeHead(statusCode, { 'Content-Type': 'application/json', 'X-Request-ID': requestId });

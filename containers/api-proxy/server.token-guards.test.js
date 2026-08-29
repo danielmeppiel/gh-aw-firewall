@@ -19,15 +19,17 @@ const {
 } = require('./test-helpers/server-mock-factories');
 
 let proxyRequest;
+let reflectEndpoints;
 let resetEffectiveTokenGuardForTests;
 let resetMaxRunsGuardForTests;
 let resetMaxCacheMissesGuardForTests;
 let resetPermissionDeniedGuardForTests;
 let resetMaxModelMultiplierGuardForTests;
 let resetAiCreditsGuardForTests;
+let resetGuardResultStateForTests;
 
 setupServerTestEnv(() => {
-  ({ proxyRequest } = require('./server'));
+  ({ proxyRequest, reflectEndpoints } = require('./server'));
   ({
     resetEffectiveTokenGuardForTests,
     resetMaxRunsGuardForTests,
@@ -36,7 +38,8 @@ setupServerTestEnv(() => {
     resetMaxModelMultiplierGuardForTests,
     resetAiCreditsGuardForTests,
   } = require('./proxy-request'));
-  return { proxyRequest, resetEffectiveTokenGuardForTests, resetMaxRunsGuardForTests, resetMaxCacheMissesGuardForTests, resetPermissionDeniedGuardForTests, resetMaxModelMultiplierGuardForTests, resetAiCreditsGuardForTests };
+  ({ resetGuardResultStateForTests } = require('./guard-result-state'));
+  return { proxyRequest, resetEffectiveTokenGuardForTests, resetMaxRunsGuardForTests, resetMaxCacheMissesGuardForTests, resetPermissionDeniedGuardForTests, resetMaxModelMultiplierGuardForTests, resetAiCreditsGuardForTests, resetGuardResultStateForTests };
 });
 
 describe('proxyRequest effective token guard', () => {
@@ -51,6 +54,7 @@ describe('proxyRequest effective token guard', () => {
     delete process.env.AWF_EFFECTIVE_TOKEN_MODEL_MULTIPLIERS;
     resetEffectiveTokenGuardForTests();
     resetAiCreditsGuardForTests();
+    resetGuardResultStateForTests();
   });
 
   afterEach(() => {
@@ -58,6 +62,7 @@ describe('proxyRequest effective token guard', () => {
     delete process.env.AWF_EFFECTIVE_TOKEN_MODEL_MULTIPLIERS;
     resetEffectiveTokenGuardForTests();
     resetAiCreditsGuardForTests();
+    resetGuardResultStateForTests();
     jest.restoreAllMocks();
   });
 
@@ -302,12 +307,14 @@ describe('proxyRequest max-ai-credits guard', () => {
     delete process.env.AWF_MAX_EFFECTIVE_TOKENS;
     resetEffectiveTokenGuardForTests();
     resetAiCreditsGuardForTests();
+    resetGuardResultStateForTests();
   });
 
   afterEach(() => {
     delete process.env.AWF_MAX_AI_CREDITS;
     resetEffectiveTokenGuardForTests();
     resetAiCreditsGuardForTests();
+    resetGuardResultStateForTests();
     jest.restoreAllMocks();
   });
 
@@ -339,6 +346,13 @@ describe('proxyRequest max-ai-credits guard', () => {
     expect(payload.error.type).toBe('ai_credits_limit_exceeded');
     expect(payload.error.max_ai_credits).toBe(0.1);
     expect(payload.error.total_ai_credits).toBeGreaterThanOrEqual(0.1);
+    expect(reflectEndpoints().guard_result.last_terminal_event).toEqual(
+      expect.objectContaining({
+        kind: 'local_guard',
+        type: 'ai_credits_limit_exceeded',
+        status_code: 403,
+      }),
+    );
   });
 
   it('allows Copilot auto and defers accounting to runtime usage tracking', async () => {
@@ -364,11 +378,13 @@ describe('proxyRequest permission-denied guard', () => {
   beforeEach(() => {
     process.env.AWF_MAX_PERMISSION_DENIED = '1';
     resetPermissionDeniedGuardForTests();
+    resetGuardResultStateForTests();
   });
 
   afterEach(() => {
     delete process.env.AWF_MAX_PERMISSION_DENIED;
     resetPermissionDeniedGuardForTests();
+    resetGuardResultStateForTests();
     jest.restoreAllMocks();
   });
 
@@ -383,6 +399,12 @@ describe('proxyRequest permission-denied guard', () => {
     await flushPromises();
 
     completeUpstreamResponse(cycle.responseHandler, { statusCode: 403 });
+    expect(reflectEndpoints().guard_result.last_terminal_event).toEqual(
+      expect.objectContaining({
+        kind: 'upstream_response',
+        status_code: 403,
+      }),
+    );
 
     // Second request — permission denied limit is now exceeded
     const req2 = makeReq();

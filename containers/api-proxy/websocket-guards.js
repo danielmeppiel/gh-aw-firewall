@@ -1,6 +1,7 @@
 'use strict';
 
 const { buildCommonGuardChecks } = require('./guards/common-guard-checks');
+const { recordLocalGuardRejection } = require('./guard-result-state');
 
 /** Maps numeric status codes used by guards to HTTP/1.1 reason phrases. */
 const HTTP_STATUS_LINES = {
@@ -21,10 +22,18 @@ function enforceWebSocketGuards({ socket, logRequest, requestId, provider, reque
     if (!guard.isBlocked(guard.block)) continue;
 
     const block = guard.block;
+    const guardLogFields = guard.buildLogFields(block);
     logRequest('warn', guard.eventName, {
       request_id: requestId,
       provider,
-      ...guard.buildLogFields(block),
+      ...guardLogFields,
+    });
+    recordLocalGuardRejection({
+      guardType: guard.eventName,
+      requestId,
+      provider,
+      statusCode: guard.statusCode,
+      guardLogFields,
     });
 
     const statusLine = HTTP_STATUS_LINES[guard.statusCode] || String(guard.statusCode);

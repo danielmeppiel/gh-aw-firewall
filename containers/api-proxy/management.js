@@ -33,6 +33,7 @@ const { getModelApiMappingReflect } = require('./model-api-mapping');
  * @property {() => object}         getMaxRunsUsage        - Returns max-runs usage summary
  * @property {() => object}         getMaxCacheMissesUsage - Returns max-cache-misses usage summary
  * @property {() => object}         getPermissionDeniedUsage - Returns permission-denied usage summary
+ * @property {() => object}         getGuardResultState - Returns secret-free guard-result state
  */
 
 /**
@@ -59,6 +60,7 @@ function createManagementHandlers(deps) {
     getMaxRunsUsage,
     getMaxCacheMissesUsage,
     getPermissionDeniedUsage,
+    getGuardResultState = () => null,
   } = deps;
 
   /**
@@ -114,6 +116,7 @@ function createManagementHandlers(deps) {
       runs: getMaxRunsUsage(),
       cache_misses: getMaxCacheMissesUsage(),
       permission_denied: getPermissionDeniedUsage(),
+      guard_result: getGuardResultState(),
       model_api_mapping: getModelApiMappingReflect(),
     };
   }

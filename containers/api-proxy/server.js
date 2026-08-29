@@ -65,6 +65,7 @@ const {
 } = require('./model-discovery');
 
 const { createManagementHandlers } = require('./management');
+const { getGuardResultReflectState } = require('./guard-result-state');
 const {
   buildUpstreamPath,
   shouldStripHeader,
@@ -162,6 +163,7 @@ const { healthResponse, reflectEndpoints, handleManagementEndpoint } = createMan
   getMaxRunsUsage: () => getMaxRunsReflectState(),
   getMaxCacheMissesUsage: () => getMaxCacheMissesReflectState(),
   getPermissionDeniedUsage: () => getPermissionDeniedReflectState(),
+  getGuardResultState: () => getGuardResultReflectState(),
 });
 
 function buildModelsJson() {

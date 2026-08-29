@@ -3,6 +3,7 @@
 const { createLogRequestCompletion, createLogUpstreamAuthError, buildCopilotAuthErrorMessage } = require('./upstream-log');
 const { handle400WithRetry } = require('./upstream-retry');
 const { setupTokenTracking } = require('./upstream-token');
+const { recordUpstreamResponse } = require('./guard-result-state');
 
 /** Maximum number of times to retry a Copilot 400 "model not supported" response. */
 const MAX_MODEL_NOT_SUPPORTED_RETRIES = 2;
@@ -77,6 +78,11 @@ function createUpstreamResponseHandlers({
     modelNotSupportedRetryCount = 0, onModelNotSupportedRetry,
     onModelEndpointBlockedRetry,
   }) {
+    recordUpstreamResponse({
+      requestId,
+      provider,
+      statusCode: proxyRes.statusCode,
+    });
     let responseBytes = 0;
     const billingInfo = extractBillingHeaders(proxyRes.headers);
     const initiatorSent = requestHeaders['x-initiator'] || null;

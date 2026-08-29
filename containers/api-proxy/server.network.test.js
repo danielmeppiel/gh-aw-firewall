@@ -475,8 +475,17 @@ describe('reflectEndpoints', () => {
     const result = reflectEndpoints();
     expect(result.ai_credits).toEqual({
       total: 0,
+      configured_max: null,
+      effective_max: 10000,
+      hard_cap: 10000,
       by_model: {},
     });
+    expect(result.guard_result).toEqual(expect.objectContaining({
+      schema_version: 1,
+      last_terminal_event: null,
+      local_guard_rejections: expect.objectContaining({ count: 0 }),
+      upstream_http_403: expect.objectContaining({ count: 0 }),
+    }));
   });
 
   it('should include cache_misses in reflect output', () => {
