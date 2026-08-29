@@ -135,6 +135,7 @@ describe('API proxy host guard result', () => {
   beforeAll(async () => {
     await cleanup(false);
     await fs.rm(ATTACK_ROOT, { recursive: true, force: true });
+    await fs.mkdir(ATTACK_ROOT, { recursive: true, mode: 0o700 });
     await upstream.start();
     runner = createRunner();
   });
@@ -194,6 +195,7 @@ describe('API proxy host guard result', () => {
       skipPull: true,
       openaiApiTarget: GUARD_RESULT_UPSTREAM_HOST,
       topologyAttach: [GUARD_RESULT_UPSTREAM_HOST],
+      volumeMounts: [`${ATTACK_ROOT}:${ATTACK_ROOT}:rw`],
       maxAiCredits: 0.1,
       captureGuardResult: true,
       proxyLogsDir: `${ATTACK_ROOT}/firewall-logs`,
