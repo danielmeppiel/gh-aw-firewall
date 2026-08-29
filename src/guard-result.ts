@@ -222,6 +222,24 @@ interface ReporterDependencies {
   verifyContainersRemoved: (dockerExecutable: string) => Promise<boolean>;
 }
 
+interface ReporterFactoryDependencies {
+  reporter: ReporterDependencies;
+  removeStaleAgentContainers: (
+    dockerExecutable: string,
+    dockerEnvironment: NodeJS.ProcessEnv,
+  ) => Promise<void>;
+  buildTrustedDockerEnvironment: (
+    dockerExecutable: string,
+    dockerHost: string,
+    dockerHome: string,
+  ) => NodeJS.ProcessEnv;
+  assertGuardResultTrustBoundary: (
+    config: WrapperConfig,
+    environment: NodeJS.ProcessEnv,
+  ) => void;
+  removeControlDirectory: (controlDirectory: string) => void;
+}
+
 const defaultSinkDependencies: SinkDependencies = {
   fstatSync: (fd) => fs.fstatSync(fd),
   readlinkSync: (targetPath) => fs.readlinkSync(targetPath),
@@ -1613,25 +1631,32 @@ export class GuardResultReporter {
   }
 }
 
-export async function createGuardResultReporter(
+async function createGuardResultReporterWithDependencies(
   config: WrapperConfig,
   sink: GuardResultSink,
-  environment: NodeJS.ProcessEnv = process.env,
+  environment: NodeJS.ProcessEnv,
+  dependencies: ReporterFactoryDependencies,
 ): Promise<GuardResultReporter> {
   if (!config.enableApiProxy) {
-    return new GuardResultReporter(config, sink, environment);
-  }
-  const executable = resolveTrustedDockerExecutable(config, environment);
-  const host = resolveTrustedDockerHost(config, environment);
-  const controlDirectory = createGuardResultControlDirectory(config, environment);
-  try {
-    await removeStaleAgentContainers(
-      executable,
-      buildTrustedDockerEnvironment(executable, host, controlDirectory),
+    return new GuardResultReporter(
+      config,
+      sink,
+      environment,
+      dependencies.reporter,
     );
-    assertGuardResultTrustBoundary(config, environment);
-    const verifiedExecutable = resolveTrustedDockerExecutable(config, environment);
-    const verifiedHost = resolveTrustedDockerHost(config, environment);
+  }
+  const executable = dependencies.reporter.resolveDockerExecutable(config, environment);
+  const host = dependencies.reporter.resolveDockerHost(config, environment);
+  const controlDirectory = dependencies.reporter.createControlDirectory(config, environment);
+  try {
+    await dependencies.removeStaleAgentContainers(
+      executable,
+      dependencies.buildTrustedDockerEnvironment(executable, host, controlDirectory),
+    );
+    dependencies.assertGuardResultTrustBoundary(config, environment);
+    const verifiedExecutable =
+      dependencies.reporter.resolveDockerExecutable(config, environment);
+    const verifiedHost = dependencies.reporter.resolveDockerHost(config, environment);
     if (verifiedExecutable !== executable || verifiedHost !== host) {
       throw new Error(
         'Invalid AWF guard-result configuration: Docker controls changed during stale-agent removal',
@@ -1641,7 +1666,7 @@ export async function createGuardResultReporter(
       config,
       sink,
       environment,
-      defaultReporterDependencies,
+      dependencies.reporter,
       {
         executable: verifiedExecutable,
         host: verifiedHost,
@@ -1649,14 +1674,38 @@ export async function createGuardResultReporter(
       },
     );
   } catch (error) {
-    fs.rmSync(controlDirectory, { recursive: true, force: true });
+    dependencies.removeControlDirectory(controlDirectory);
     throw error;
   }
+}
+
+const defaultReporterFactoryDependencies: ReporterFactoryDependencies = {
+  reporter: defaultReporterDependencies,
+  removeStaleAgentContainers,
+  buildTrustedDockerEnvironment,
+  assertGuardResultTrustBoundary,
+  removeControlDirectory: (controlDirectory) => {
+    fs.rmSync(controlDirectory, { recursive: true, force: true });
+  },
+};
+
+export async function createGuardResultReporter(
+  config: WrapperConfig,
+  sink: GuardResultSink,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<GuardResultReporter> {
+  return createGuardResultReporterWithDependencies(
+    config,
+    sink,
+    environment,
+    defaultReporterFactoryDependencies,
+  );
 }
 
 /** @internal Exposed only for focused lifecycle tests. */
 // ts-prune-ignore-next
 export const guardResultTestHelpers = {
+  createGuardResultReporterWithDependencies,
   removeStaleAgentContainers,
   verifyAwfContainersRemoved,
 };

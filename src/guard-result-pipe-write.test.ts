@@ -1,3 +1,6 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   GUARDED_PIPE_BUF_BYTES,
   writeGuardResultRecord,
@@ -12,6 +15,26 @@ describe('writeGuardResultRecord', () => {
 
     expect(writeSync).toHaveBeenCalledTimes(1);
     expect(writeSync).toHaveBeenCalledWith(3, payload);
+  });
+
+  it('uses the Node synchronous write primitive by default', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-pipe-write-'));
+    const outputPath = path.join(directory, 'record');
+    const fd = fs.openSync(outputPath, 'w');
+    const payload = Buffer.from('{"schema_version":1}\n');
+
+    try {
+      writeGuardResultRecord(fd, payload);
+      fs.closeSync(fd);
+      expect(fs.readFileSync(outputPath)).toEqual(payload);
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // The successful path already closed the descriptor.
+      }
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('detects a partial write', () => {

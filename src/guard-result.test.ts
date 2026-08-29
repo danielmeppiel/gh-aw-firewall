@@ -6,6 +6,7 @@ import {
   assertGuardResultTrustBoundary,
   buildTrustedDockerEnvironment,
   createGuardResultControlDirectory,
+  createGuardResultReporter,
   createGuardResultSinkFromEnvironment,
   GUARD_RESULT_FD_ENV,
   GuardResultReporter,
@@ -212,6 +213,36 @@ function reflectWithSchemaVersion(schemaVersion: number): string {
   return JSON.stringify(reflect);
 }
 
+interface MutableReflectDocument {
+  ai_credits: Record<string, unknown>;
+  guard_result: {
+    invocation: Record<string, unknown>;
+    proxy: Record<string, unknown>;
+    requests: Record<string, unknown>;
+    last_terminal_event: unknown;
+    local_guard_rejections: {
+      count: unknown;
+      by_type: Record<string, unknown>;
+      last: unknown;
+      last_ai_credits_limit_exceeded: unknown;
+    };
+    upstream_http_403: {
+      count: unknown;
+      last: unknown;
+    };
+    snapshot_at: unknown;
+  };
+}
+
+function mutateReflect(
+  raw: string,
+  mutate: (document: MutableReflectDocument) => void,
+): string {
+  const document = JSON.parse(raw) as MutableReflectDocument;
+  mutate(document);
+  return JSON.stringify(document);
+}
+
 function reporter(
   sink: MemorySink,
   rawReflect: string | Promise<string>,
@@ -408,6 +439,7 @@ describe('GuardResultReporter', () => {
   it.each([
     ['missing guard state', JSON.stringify({ ai_credits: {} }), 'missing_proxy_state'],
     ['malformed JSON', '{not-json', 'malformed_proxy_reflect'],
+    ['non-object JSON', '[]', 'malformed_proxy_reflect'],
     [
       'unsupported schema',
       reflectWithSchemaVersion(2),
@@ -431,6 +463,100 @@ describe('GuardResultReporter', () => {
       reason: expectedReason,
       proxy: null,
     }));
+  });
+
+  it('rejects malformed event correlation and authoritative credit relationships', async () => {
+    const terminalCredit = localCreditEvent(2);
+    const terminalUpstream403 = upstreamEvent(403, 2);
+    const malformedReflects = [
+      mutateReflect(
+        reflectJson({ terminal: upstreamEvent(200) }),
+        (document) => {
+          (document.guard_result.last_terminal_event as Record<string, unknown>).occurred_at =
+            'not-a-timestamp';
+        },
+      ),
+      mutateReflect(
+        reflectJson({ terminal: localResponseEvent() }),
+        (document) => {
+          delete (document.guard_result.last_terminal_event as Record<string, unknown>).type;
+        },
+      ),
+      mutateReflect(
+        reflectJson({ terminal: terminalCredit, localEvent: terminalCredit }),
+        (document) => {
+          (document.guard_result.last_terminal_event as Record<string, unknown>).hard_cap =
+            'not-boolean';
+        },
+      ),
+      mutateReflect(reflectJson(), (document) => {
+        document.guard_result.local_guard_rejections.by_type = { malformed: -1 };
+      }),
+      mutateReflect(reflectJson(), (document) => {
+        document.guard_result.local_guard_rejections.by_type = { mismatched: 1 };
+      }),
+      mutateReflect(reflectJson(), (document) => {
+        document.guard_result.proxy.started_at = '2026-08-28T12:00:01.000Z';
+      }),
+      mutateReflect(
+        reflectJson({ terminal: terminalCredit, localEvent: terminalCredit }),
+        (document) => {
+          (document.guard_result.local_guard_rejections.last as Record<string, unknown>).event_id =
+            UPSTREAM_EVENT_ID;
+        },
+      ),
+      mutateReflect(
+        reflectJson({ terminal: terminalCredit, localEvent: terminalCredit }),
+        (document) => {
+          document.guard_result.local_guard_rejections.last_ai_credits_limit_exceeded = null;
+        },
+      ),
+      mutateReflect(
+        reflectJson({
+          terminal: terminalUpstream403,
+          upstream403Event: terminalUpstream403,
+        }),
+        (document) => {
+          (document.guard_result.upstream_http_403.last as Record<string, unknown>).event_id =
+            SUCCESS_EVENT_ID;
+        },
+      ),
+      reflectJson({
+        terminal: upstreamEvent(200, 1, SUCCESS_EVENT_ID),
+        localEvent: localCreditEvent(2),
+      }),
+      reflectJson({
+        terminal: upstreamEvent(200, 2, SUCCESS_EVENT_ID),
+        localEvent: null,
+        lastAiCreditsEvent: localCreditEvent(1),
+      }),
+      reflectJson({
+        terminal: upstreamEvent(200, 2, SUCCESS_EVENT_ID),
+        localEvent: localCreditEvent(1, 0.5),
+        total: 0.5,
+      }),
+    ];
+
+    for (const raw of malformedReflects) {
+      const sink = new MemorySink();
+      const instance = reporter(sink, raw);
+      await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+      await instance.emitAfterCleanup();
+      expect(sink.records[0]).toEqual(expect.objectContaining({
+        classification: 'indeterminate',
+        reason: 'malformed_proxy_reflect',
+      }));
+    }
+  });
+
+  it('rejects an authoritative effective limit that differs from configuration', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson({ effectiveMax: 2 }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0].reason).toBe('stale_proxy_reflect');
   });
 
   it('distinguishes proxy startup failure from post-run unavailability', async () => {
@@ -661,6 +787,197 @@ describe('GuardResultReporter', () => {
       reason: 'api_proxy_disabled',
       agent_exit_code: 42,
     }));
+  });
+
+  it('fails closed when proxy state never becomes stable', async () => {
+    const sink = new MemorySink();
+    let generation = 0;
+    const readProxyReflect = jest.fn(async () =>
+      reflectJson({ requestGeneration: ++generation }));
+    const instance = new GuardResultReporter(
+      config(),
+      sink,
+      {},
+      {
+        now: () => NOW,
+        resolveDockerExecutable: () => '/usr/bin/docker',
+        resolveDockerHost: () => 'unix:///run/docker.sock',
+        createControlDirectory: () => '/secure/guard-control',
+        readProxyReflect,
+        verifyContainersRemoved: async () => true,
+      },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(readProxyReflect.mock.calls.length).toBeGreaterThan(2);
+    expect(sink.records[0].reason).toBe('proxy_state_unstable');
+  });
+
+  it('requires the local credit rejection to correspond to an agent failure', async () => {
+    const terminal = localCreditEvent();
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson({
+      terminal,
+      localEvent: terminal,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 0);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0].reason).toBe('guard_rejection_without_agent_failure');
+  });
+
+  it('reports an unconfigured limit when no terminal rejection exists', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(
+      sink,
+      reflectJson({
+        configuredMax: null,
+        effectiveMax: 10_000,
+        total: 0.25,
+      }),
+      { maxAiCredits: undefined },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0].classification).toBe('limit_not_configured');
+  });
+
+  it('preserves the first workflow failure and emits at most once without a capture', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson());
+    instance.markWorkflowFailure('container_startup_failure');
+    instance.markWorkflowFailure();
+
+    await instance.emitFailure();
+    await instance.emitAfterCleanup();
+    await instance.closeWithoutResult();
+
+    expect(sink.records).toHaveLength(1);
+    expect(sink.records[0].reason).toBe('container_startup_failure');
+  });
+
+  it('uses the backward-compatible public factory when the proxy is disabled', async () => {
+    const sink = new MemorySink();
+    const instance = await createGuardResultReporter(
+      config({ enableApiProxy: false }),
+      sink,
+      {},
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 9);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0].reason).toBe('api_proxy_disabled');
+  });
+
+  it('revalidates frozen controls after stale-agent removal', async () => {
+    const sink = new MemorySink();
+    const controlDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'awf-factory-control-'),
+    );
+    const resolveDockerExecutable = jest.fn(() => '/usr/bin/docker');
+    const resolveDockerHost = jest.fn(() => 'unix:///run/docker.sock');
+    const removeStaleAgentContainers = jest.fn(async () => {});
+    const assertTrustBoundary = jest.fn();
+    const instance = await guardResultTestHelpers.createGuardResultReporterWithDependencies(
+      config(),
+      sink,
+      {},
+      {
+        reporter: {
+          now: () => NOW,
+          resolveDockerExecutable,
+          resolveDockerHost,
+          createControlDirectory: () => controlDirectory,
+          readProxyReflect: async () => reflectJson(),
+          verifyContainersRemoved: async () => true,
+        },
+        removeStaleAgentContainers,
+        buildTrustedDockerEnvironment: () => ({
+          HOME: controlDirectory,
+          PATH: '/usr/bin',
+          DOCKER_HOST: 'unix:///run/docker.sock',
+        }),
+        assertGuardResultTrustBoundary: assertTrustBoundary,
+        removeControlDirectory: jest.fn(),
+      },
+    );
+
+    expect(removeStaleAgentContainers).toHaveBeenCalledTimes(1);
+    expect(assertTrustBoundary).toHaveBeenCalledWith(config(), {});
+    expect(resolveDockerExecutable).toHaveBeenCalledTimes(2);
+    expect(resolveDockerHost).toHaveBeenCalledTimes(2);
+    await instance.closeWithoutResult();
+  });
+
+  it('removes protected control state if Docker controls change during revalidation', async () => {
+    const sink = new MemorySink();
+    const removeControlDirectory = jest.fn();
+    const resolveDockerExecutable = jest.fn()
+      .mockReturnValueOnce('/usr/bin/docker')
+      .mockReturnValueOnce('/usr/bin/replaced-docker');
+
+    await expect(
+      guardResultTestHelpers.createGuardResultReporterWithDependencies(
+        config(),
+        sink,
+        {},
+        {
+          reporter: {
+            now: () => NOW,
+            resolveDockerExecutable,
+            resolveDockerHost: () => 'unix:///run/docker.sock',
+            createControlDirectory: () => '/secure/guard-control',
+            readProxyReflect: async () => reflectJson(),
+            verifyContainersRemoved: async () => true,
+          },
+          removeStaleAgentContainers: async () => {},
+          buildTrustedDockerEnvironment: () => ({}),
+          assertGuardResultTrustBoundary: jest.fn(),
+          removeControlDirectory,
+        },
+      ),
+    ).rejects.toThrow('Docker controls changed');
+    expect(removeControlDirectory).toHaveBeenCalledWith('/secure/guard-control');
+  });
+
+  it('removes the process-exit cleanup hook when protected state is released', async () => {
+    const sink = new MemorySink();
+    const controlDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'awf-exit-control-'),
+    );
+    const previousListeners = new Set(process.listeners('exit'));
+    const instance = new GuardResultReporter(
+      config(),
+      sink,
+      {},
+      {
+        now: () => NOW,
+        resolveDockerExecutable: () => '/usr/bin/docker',
+        resolveDockerHost: () => 'unix:///run/docker.sock',
+        createControlDirectory: () => controlDirectory,
+        readProxyReflect: async () => reflectJson(),
+        verifyContainersRemoved: async () => true,
+      },
+      {
+        executable: '/usr/bin/docker',
+        host: 'unix:///run/docker.sock',
+        controlDirectory,
+      },
+    );
+    const exitCleanup = process.listeners('exit')
+      .find((listener) => !previousListeners.has(listener));
+
+    expect(exitCleanup).toBeDefined();
+    exitCleanup!(0);
+    expect(fs.existsSync(controlDirectory)).toBe(false);
+    await instance.closeWithoutResult();
+    expect(process.listeners('exit')).not.toContain(exitCleanup);
   });
 });
 
