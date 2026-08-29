@@ -714,6 +714,22 @@ export function assertGuardResultTrustBoundary(
       'Invalid AWF guard-result configuration: workspace exposes the Docker CLI configuration to the agent',
     );
   }
+  for (const mount of config.volumeMounts ?? []) {
+    const source = mount.split(':', 1)[0];
+    let sourceStats: fs.Stats;
+    try {
+      sourceStats = fs.lstatSync(source);
+    } catch {
+      throw new Error(
+        `Invalid AWF guard-result configuration: cannot inspect custom mount source ${source}`,
+      );
+    }
+    if (sourceStats.isSymbolicLink()) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: symlink-backed custom mount source ${source} is not supported`,
+      );
+    }
+  }
   const canonicalWorkDir = canonicalizeForComparison(
     config.workDir,
     defaultDockerPathDependencies,
@@ -1393,14 +1409,15 @@ export class GuardResultReporter {
             workDir,
             this.trustedDockerExecutable!,
           );
-          this.capture = parseCapture(
+          const capture = parseCapture(
             raw,
             this.invocationId,
             this.expectedConfiguredMax,
             this.dependencies.now(),
           );
-          if (this.capture.ok) {
-            const evidence = this.capture.evidence;
+          this.capture = capture;
+          if (capture.ok) {
+            const evidence = capture.evidence;
             const signature = JSON.stringify({
               generation: evidence.requestGeneration,
               terminalEventId: evidence.lastTerminalEvent?.event_id ?? null,
@@ -1414,7 +1431,7 @@ export class GuardResultReporter {
               this.capture = { ok: false, reason: 'proxy_state_unstable' };
               break;
             }
-          } else if (this.capture.reason !== 'proxy_requests_in_flight') {
+          } else if (capture.reason !== 'proxy_requests_in_flight') {
             break;
           } else {
             stableSignature = undefined;
@@ -1603,12 +1620,24 @@ export async function createGuardResultReporter(
       executable,
       buildTrustedDockerEnvironment(executable, host, controlDirectory),
     );
+    assertGuardResultTrustBoundary(config, environment);
+    const verifiedExecutable = resolveTrustedDockerExecutable(config, environment);
+    const verifiedHost = resolveTrustedDockerHost(config, environment);
+    if (verifiedExecutable !== executable || verifiedHost !== host) {
+      throw new Error(
+        'Invalid AWF guard-result configuration: Docker controls changed during stale-agent removal',
+      );
+    }
     return new GuardResultReporter(
       config,
       sink,
       environment,
       defaultReporterDependencies,
-      { executable, host, controlDirectory },
+      {
+        executable: verifiedExecutable,
+        host: verifiedHost,
+        controlDirectory,
+      },
     );
   } catch (error) {
     fs.rmSync(controlDirectory, { recursive: true, force: true });

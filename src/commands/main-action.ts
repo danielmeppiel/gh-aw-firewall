@@ -52,7 +52,6 @@ import {
   setAwfDockerExecutable,
 } from '../docker-host';
 import {
-  assertGuardResultTrustBoundary,
   buildTrustedDockerEnvironment,
   createGuardResultSinkFromEnvironment,
   createGuardResultReporter,
@@ -335,7 +334,6 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
   let guardResultReporter: GuardResultReporter | undefined;
   try {
     if (guardResultSink) {
-      assertGuardResultTrustBoundary(config);
       guardResultReporter = await createGuardResultReporter(
         config,
         guardResultSink,

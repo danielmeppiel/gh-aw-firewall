@@ -709,7 +709,7 @@ describe('anonymous guard-result FD validation', () => {
       }), {})).toThrow('protected host control path');
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: ['/:/host-root:ro'],
-      }), {})).toThrow('protected host control path');
+      }), {})).toThrow('aliases the protected AWF work directory');
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: ['/proc/1/fd:/host-fds:ro'],
       }), {})).toThrow('protected host control path');
@@ -725,7 +725,7 @@ describe('anonymous guard-result FD validation', () => {
       try {
         expect(() => assertGuardResultTrustBoundary(config({
           volumeMounts: [`${rootLink}:/host-root:ro`],
-        }), {})).toThrow('protected host control path');
+        }), {})).toThrow('symlink-backed custom mount');
       } finally {
         fs.rmSync(directory, { recursive: true, force: true });
       }
