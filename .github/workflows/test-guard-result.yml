@@ -1,0 +1,78 @@
+name: Guard Result Lifecycle
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guard-result:
+    name: Strict Topology Guard Result
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build project
+        run: npm run build
+
+      - name: Build local service images
+        run: |
+          retry_docker_build() {
+            local image="$1"
+            local context="$2"
+            local attempt
+            for attempt in 1 2 3; do
+              if docker build -t "$image" "$context"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep $((attempt * 10))
+              fi
+            done
+            return 1
+          }
+          retry_docker_build ghcr.io/github/gh-aw-firewall/squid:latest containers/squid/
+          retry_docker_build ghcr.io/github/gh-aw-firewall/agent:latest containers/agent/
+          retry_docker_build ghcr.io/github/gh-aw-firewall/api-proxy:latest containers/api-proxy/
+
+      - name: Pre-test cleanup
+        run: ./scripts/ci/cleanup.sh || true
+
+      - name: Run real lifecycle regression
+        run: |
+          npm run test:integration -- \
+            --runInBand \
+            --testPathPatterns="api-proxy-guard-result" \
+            --verbose
+        env:
+          JEST_TIMEOUT: 900000
+
+      - name: Post-test cleanup
+        if: always()
+        run: ./scripts/ci/cleanup.sh || true
+
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          docker ps -a || true
+          docker logs awf-squid 2>&1 || true
+          docker logs awf-api-proxy 2>&1 || true
+          docker logs awf-agent 2>&1 || true
+          find /tmp -maxdepth 2 -type d -name 'awf-*' -print 2>/dev/null || true

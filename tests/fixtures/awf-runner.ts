@@ -33,6 +33,9 @@ export interface AwfOptions {
   copilotApiTarget?: string; // Custom Copilot API target (--copilot-api-target)
   openaiApiTarget?: string; // Custom OpenAI API target (--openai-api-target)
   anthropicApiTarget?: string; // Custom Anthropic API target (--anthropic-api-target)
+  maxAiCredits?: number; // AI-credit guard threshold
+  captureGuardResult?: boolean; // Capture the internal anonymous-pipe result on fd 3
+  proxyLogsDir?: string; // Host path used for Squid and API-proxy logs
 }
 
 export interface AwfResult {
@@ -42,6 +45,7 @@ export interface AwfResult {
   success: boolean;
   timedOut: boolean;
   workDir?: string; // Extracted from stderr logs
+  guardResult?: string; // Raw newline-delimited guard-result channel output
 }
 
 /**
@@ -98,6 +102,9 @@ export class AwfRunner {
 
     if (options.imageTag) {
       args.push('--image-tag', options.imageTag);
+    }
+    if (options.proxyLogsDir) {
+      args.push('--proxy-logs-dir', options.proxyLogsDir);
     }
 
     // Add volume mounts
@@ -169,6 +176,9 @@ export class AwfRunner {
     if (options.noRateLimit) {
       args.push('--no-rate-limit');
     }
+    if (options.maxAiCredits !== undefined) {
+      args.push('--max-ai-credits', String(options.maxAiCredits));
+    }
 
     // Add --env-all flag
     if (options.envAll) {
@@ -188,7 +198,7 @@ export class AwfRunner {
     // Add the command to execute
     args.push(command);
 
-    const execOptions = {
+    const execOptions: execa.Options = {
       reject: false, // Don't throw on non-zero exit
       all: true,
       timeout: options.timeout || 120000, // Default 2 minutes
@@ -199,9 +209,26 @@ export class AwfRunner {
     };
 
     let result: ExecaReturnValue;
+    let guardResult: string | undefined;
 
     try {
-      result = await execa('node', [this.awfPath, ...args], execOptions);
+      if (options.captureGuardResult) {
+        const wrapper = [
+          'set +e',
+          'guard_result="$(AWF_GUARD_RESULT_FD=3 "$@" 3>&1 1>&2)"',
+          'status=$?',
+          'if [ -n "$guard_result" ]; then printf "%s\\n" "$guard_result"; fi',
+          'exit "$status"',
+        ].join('\n');
+        result = await execa(
+          'bash',
+          ['-c', wrapper, 'awf-guard-result', 'node', this.awfPath, ...args],
+          execOptions,
+        );
+        guardResult = result.stdout || '';
+      } else {
+        result = await execa('node', [this.awfPath, ...args], execOptions);
+      }
     } catch (error: any) {
       // Handle timeout
       if (error.timedOut) {
@@ -211,6 +238,7 @@ export class AwfRunner {
           stderr: error.stderr || '',
           success: false,
           timedOut: true,
+          guardResult,
         };
       }
       throw error;
@@ -226,6 +254,7 @@ export class AwfRunner {
         success: false,
         timedOut: true,
         workDir: this.extractWorkDir(result.stderr || ''),
+        guardResult,
       };
     }
 
@@ -242,6 +271,7 @@ export class AwfRunner {
       success: exitCode === 0,
       timedOut: false,
       workDir,
+      guardResult,
     };
   }
 
