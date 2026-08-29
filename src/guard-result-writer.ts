@@ -7,6 +7,28 @@ import {
 const OUTPUT_FD = 3;
 export const INTERNAL_GUARD_RESULT_WRITER_ARG = '__awf_internal_guard_result_writer_v1';
 
+interface GuardResultWriterDependencies {
+  stdin: {
+    on(event: 'data', listener: (chunk: Buffer) => void): unknown;
+    on(event: 'end', listener: () => void): unknown;
+    on(event: 'error', listener: (error: Error) => void): unknown;
+  };
+  stdout: { write: (message: string) => unknown };
+  stderr: { write: (message: string) => unknown };
+  closeSync: (fd: number) => void;
+  writeRecord: (fd: number, record: Buffer) => void;
+  exit: (code: number) => never;
+}
+
+const defaultWriterDependencies: GuardResultWriterDependencies = {
+  stdin: process.stdin,
+  stdout: process.stdout,
+  stderr: process.stderr,
+  closeSync: fs.closeSync,
+  writeRecord: writeGuardResultRecord,
+  exit: process.exit,
+};
+
 export class GuardResultWriterBuffer {
   private input = Buffer.alloc(0);
 
@@ -46,13 +68,15 @@ export class GuardResultWriterBuffer {
   }
 }
 
-export function runGuardResultWriter(): void {
+export function runGuardResultWriter(
+  dependencies: GuardResultWriterDependencies = defaultWriterDependencies,
+): void {
   const buffer = new GuardResultWriterBuffer();
   let finished = false;
 
   function fail(message: string): never {
-    process.stderr.write(`AWF guard-result writer: ${message}\n`);
-    process.exit(74);
+    dependencies.stderr.write(`AWF guard-result writer: ${message}\n`);
+    return dependencies.exit(74);
   }
 
   function finish(): void {
@@ -66,28 +90,28 @@ export function runGuardResultWriter(): void {
       fail(error instanceof Error ? error.message : 'invalid record');
     }
     if (record === null) {
-      fs.closeSync(OUTPUT_FD);
-      process.exit(0);
+      dependencies.closeSync(OUTPUT_FD);
+      dependencies.exit(0);
     }
 
     try {
-      writeGuardResultRecord(OUTPUT_FD, record);
+      dependencies.writeRecord(OUTPUT_FD, record);
     } catch {
       fail('atomic pipe write failed');
     }
 
-    fs.closeSync(OUTPUT_FD);
-    process.stdout.write('ok\n');
+    dependencies.closeSync(OUTPUT_FD);
+    dependencies.stdout.write('ok\n');
   }
 
-  process.stdin.on('data', (chunk: Buffer) => {
+  dependencies.stdin.on('data', (chunk: Buffer) => {
     try {
       buffer.append(chunk);
     } catch (error) {
       fail(error instanceof Error ? error.message : 'invalid record');
     }
   });
-  process.stdin.on('end', finish);
-  process.stdin.on('error', () => fail('control pipe read failed'));
-  process.stdout.write('ready\n');
+  dependencies.stdin.on('end', finish);
+  dependencies.stdin.on('error', () => fail('control pipe read failed'));
+  dependencies.stdout.write('ready\n');
 }

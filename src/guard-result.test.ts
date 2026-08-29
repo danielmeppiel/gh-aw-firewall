@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,14 +9,20 @@ import {
   createGuardResultSinkFromEnvironment,
   GUARD_RESULT_FD_ENV,
   GuardResultReporter,
+  guardResultTestHelpers,
   parseGuardResultDockerHost,
   resolveTrustedDockerHost,
   resolveTrustedDockerExecutable,
+  readApiProxyReflect,
   type GuardResultRecord,
   type GuardResultSink,
   validateAnonymousPipeFd,
 } from './guard-result';
 import type { WrapperConfig } from './types';
+import { mockExecaFn } from './test-helpers/mock-execa.test-utils';
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('execa', () => require('./test-helpers/mock-execa.test-utils').execaMockFactory());
 
 const NOW = new Date('2026-08-28T12:00:00.000Z');
 const INVOCATION_ID = '123e4567-e89b-42d3-a456-426614174000';
@@ -39,6 +46,29 @@ class MemorySink implements GuardResultSink {
   async closeWithoutResult(): Promise<void> {
     this.closedWithoutResult = true;
   }
+}
+
+function minimalResultRecord(): GuardResultRecord {
+  return {
+    schema_version: 1,
+    result_type: 'awf_guard_result',
+    classification: 'below_limit',
+    reason: 'below_limit',
+    invocation: {
+      id: INVOCATION_ID,
+      github_run_id: null,
+      github_run_attempt: null,
+    },
+    agent_exit_code: 1,
+    cleanup: { status: 'succeeded' },
+    captured_at: NOW.toISOString(),
+    emitted_at: NOW.toISOString(),
+    proxy: null,
+    ai_credits: null,
+    terminal_event: null,
+    local_guard_rejections: 0,
+    upstream_http_403: { count: 0, last: null },
+  };
 }
 
 function config(overrides: Partial<WrapperConfig> = {}): WrapperConfig {
@@ -644,6 +674,203 @@ describe('anonymous guard-result FD validation', () => {
     expect(() => createGuardResultSinkFromEnvironment(environment))
       .toThrow(`Invalid ${GUARD_RESULT_FD_ENV}`);
     expect(environment[GUARD_RESULT_FD_ENV]).toBeUndefined();
+  });
+
+  describe('anonymous pipe sink lifecycle', () => {
+    function sinkHarness(stdinAvailable = true) {
+      const writer = new EventEmitter() as EventEmitter & {
+        stdout: EventEmitter;
+        stdin: {
+          end: jest.Mock;
+          destroy: jest.Mock;
+        } | null;
+      };
+      writer.stdout = new EventEmitter();
+      writer.stdin = stdinAvailable
+        ? { end: jest.fn(), destroy: jest.fn() }
+        : null;
+      const closeSync = jest.fn();
+      const spawn = jest.fn(() => writer);
+      const environment: NodeJS.ProcessEnv = {
+        [GUARD_RESULT_FD_ENV]: '9',
+      };
+      const sink = createGuardResultSinkFromEnvironment(environment, {
+        fstatSync: () => ({ isFIFO: () => true }),
+        readlinkSync: () => 'pipe:[123456]',
+        readFileSync: () => 'flags:\t01\n',
+        closeSync,
+        randomUUID: () => INVOCATION_ID,
+        spawn: spawn as unknown as typeof import('child_process').spawn,
+      })!;
+      return { writer, closeSync, spawn, environment, sink };
+    }
+
+    it('transfers ownership, waits for readiness, and emits one record', async () => {
+      const test = sinkHarness();
+      expect(test.closeSync).toHaveBeenCalledWith(9);
+      expect(test.environment[GUARD_RESULT_FD_ENV]).toBeUndefined();
+      expect(test.spawn).toHaveBeenCalledWith(
+        process.execPath,
+        expect.arrayContaining(['__awf_internal_guard_result_writer_v1']),
+        expect.objectContaining({
+          env: {},
+          stdio: ['pipe', 'pipe', 'pipe', 9],
+        }),
+      );
+
+      test.writer.stdout.emit('data', Buffer.from('ready\n'));
+      await expect(test.sink.ready()).resolves.toBeUndefined();
+      const emitted = test.sink.emit(minimalResultRecord());
+      expect(test.writer.stdin?.end).toHaveBeenCalledWith(
+        Buffer.from(`${JSON.stringify(minimalResultRecord())}\n`),
+      );
+      test.writer.stdout.emit('data', Buffer.from('ok\n'));
+      test.writer.emit('close', 0);
+      await expect(emitted).resolves.toBeUndefined();
+      await expect(test.sink.emit(minimalResultRecord()))
+        .rejects.toThrow('already completed');
+    });
+
+    it('reports writer readiness, framing, and control-pipe failures', async () => {
+      const earlyExit = sinkHarness();
+      earlyExit.writer.emit('close', 74);
+      await expect(earlyExit.sink.ready()).rejects.toThrow('before readiness');
+
+      const missingInput = sinkHarness(false);
+      missingInput.writer.stdout.emit('data', Buffer.from('ready\n'));
+      await missingInput.sink.ready();
+      await expect(missingInput.sink.emit(minimalResultRecord()))
+        .rejects.toThrow('control pipe is unavailable');
+
+      const oversized = sinkHarness();
+      oversized.writer.stdout.emit('data', Buffer.from('ready\n'));
+      await oversized.sink.ready();
+      await expect(oversized.sink.emit({
+        ...minimalResultRecord(),
+        reason: 'x'.repeat(5000),
+      })).rejects.toThrow('atomic pipe bound');
+      expect(oversized.writer.stdin?.destroy).toHaveBeenCalled();
+
+      const badAck = sinkHarness();
+      badAck.writer.stdout.emit('data', Buffer.from('ready\n'));
+      await badAck.sink.ready();
+      const failed = badAck.sink.emit(minimalResultRecord());
+      badAck.writer.emit('close', 1);
+      await expect(failed).rejects.toThrow('atomic pipe write failed');
+    });
+
+    it('closes the writer cleanly without a result', async () => {
+      const test = sinkHarness();
+      test.writer.stdout.emit('data', Buffer.from('ready\n'));
+      await test.sink.ready();
+      const closing = test.sink.closeWithoutResult();
+      expect(test.writer.stdin?.end).toHaveBeenCalledWith();
+      test.writer.emit('close', 0);
+      await expect(closing).resolves.toBeUndefined();
+      await expect(test.sink.closeWithoutResult()).resolves.toBeUndefined();
+    });
+  });
+
+  describe('Docker-backed guard lifecycle helpers', () => {
+    beforeEach(() => mockExecaFn.mockReset());
+
+    it('reads reflect through the pinned Docker executable', async () => {
+      mockExecaFn.mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: '{"guard_result":{}}',
+        timedOut: false,
+      } as never);
+
+      await expect(readApiProxyReflect('/tmp/unused', '/usr/bin/docker'))
+        .resolves.toBe('{"guard_result":{}}');
+      expect(mockExecaFn).toHaveBeenCalledWith(
+        '/usr/bin/docker',
+        expect.arrayContaining(['exec', 'awf-api-proxy', 'node', '-e']),
+        expect.objectContaining({ extendEnv: false, reject: false }),
+      );
+    });
+
+    it('rejects unavailable and timed-out reflect reads', async () => {
+      for (const result of [
+        { exitCode: 1, stdout: '', timedOut: false },
+        { exitCode: 0, stdout: '', timedOut: true },
+      ]) {
+        mockExecaFn.mockResolvedValueOnce(result as never);
+        await expect(readApiProxyReflect('/tmp/unused', '/usr/bin/docker'))
+          .rejects.toThrow('reflect unavailable');
+      }
+    });
+
+    it('verifies all guarded containers are absent', async () => {
+      mockExecaFn.mockResolvedValue({
+        exitCode: 0,
+        stdout: '',
+      } as never);
+      await expect(
+        guardResultTestHelpers.verifyAwfContainersRemoved('/usr/bin/docker'),
+      ).resolves.toBe(true);
+      expect(mockExecaFn).toHaveBeenCalledTimes(4);
+
+      mockExecaFn.mockReset();
+      mockExecaFn.mockResolvedValue({
+        exitCode: 0,
+        stdout: 'container-id',
+      } as never);
+      await expect(
+        guardResultTestHelpers.verifyAwfContainersRemoved('/usr/bin/docker'),
+      ).resolves.toBe(false);
+    });
+
+    it('removes validated stale agent container IDs', async () => {
+      mockExecaFn
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          stdout: '0123456789ab\n',
+        } as never)
+        .mockResolvedValueOnce({ exitCode: 0, stdout: '' } as never)
+        .mockResolvedValueOnce({ exitCode: 0, stdout: '' } as never);
+
+      await expect(guardResultTestHelpers.removeStaleAgentContainers(
+        '/usr/bin/docker',
+        { HOME: '/safe', PATH: '/usr/bin', DOCKER_HOST: 'unix:///run/docker.sock' },
+      )).resolves.toBeUndefined();
+      expect(mockExecaFn).toHaveBeenNthCalledWith(
+        2,
+        '/usr/bin/docker',
+        ['rm', '-f', '0123456789ab'],
+        expect.objectContaining({ extendEnv: false }),
+      );
+    });
+
+    it('fails closed for stale-container query, ID, and removal errors', async () => {
+      mockExecaFn.mockResolvedValueOnce({ exitCode: 1, stdout: '' } as never);
+      await expect(guardResultTestHelpers.removeStaleAgentContainers(
+        '/usr/bin/docker',
+        {},
+      )).rejects.toThrow('verify stale');
+
+      mockExecaFn.mockReset();
+      mockExecaFn.mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: 'not-an-id',
+      } as never);
+      await expect(guardResultTestHelpers.removeStaleAgentContainers(
+        '/usr/bin/docker',
+        {},
+      )).rejects.toThrow('malformed stale');
+
+      mockExecaFn.mockReset();
+      mockExecaFn
+        .mockResolvedValueOnce({
+          exitCode: 0,
+          stdout: '0123456789ab',
+        } as never)
+        .mockResolvedValueOnce({ exitCode: 1, stdout: '' } as never);
+      await expect(guardResultTestHelpers.removeStaleAgentContainers(
+        '/usr/bin/docker',
+        {},
+      )).rejects.toThrow('Unable to remove stale');
+    });
   });
 
   it('does not start a writer or emit a record for an invalid supplied FD', () => {

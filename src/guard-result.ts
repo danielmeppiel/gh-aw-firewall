@@ -1653,3 +1653,10 @@ export async function createGuardResultReporter(
     throw error;
   }
 }
+
+/** @internal Exposed only for focused lifecycle tests. */
+// ts-prune-ignore-next
+export const guardResultTestHelpers = {
+  removeStaleAgentContainers,
+  verifyAwfContainersRemoved,
+};
