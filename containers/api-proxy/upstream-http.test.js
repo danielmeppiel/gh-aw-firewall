@@ -96,6 +96,39 @@ describe('upstream-http', () => {
     expect(httpsRequest).toHaveBeenCalledTimes(2);
   });
 
+  test('does not launch a delayed retry after the downstream closes', async () => {
+    const proxyReq = { on: jest.fn(), write: jest.fn(), end: jest.fn() };
+    const responseCallbacks = [];
+    const httpsRequest = jest.fn((_options, cb) => {
+      responseCallbacks.push(cb);
+      return proxyReq;
+    });
+    let resolveSleep;
+    const sleep = jest.fn(() => new Promise(resolve => {
+      resolveSleep = resolve;
+    }));
+    const handleUpstreamResponse = jest.fn();
+    const context = createContext();
+    const sendUpstreamRequest = createSendUpstreamRequest({
+      https: { request: httpsRequest },
+      proxyAgent: {},
+      handleUpstreamResponse,
+      sleep,
+      otel: { endSpanError: jest.fn() },
+      handleRequestError: jest.fn(),
+      metrics: { increment: jest.fn(), observe: jest.fn() },
+    });
+
+    sendUpstreamRequest({}, context);
+    responseCallbacks[0]({ statusCode: 400, headers: {} });
+    handleUpstreamResponse.mock.calls[0][2].onModelNotSupportedRetry();
+    context.res.awfGuardResultAborted = true;
+    resolveSleep();
+    await Promise.resolve();
+
+    expect(httpsRequest).toHaveBeenCalledTimes(1);
+  });
+
   test('signs every upstream attempt with the final body', async () => {
     const proxyReq = { on: jest.fn(), write: jest.fn(), end: jest.fn() };
     const responseCallbacks = [];

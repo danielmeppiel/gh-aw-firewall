@@ -24,7 +24,7 @@ const API_PROXY_IP = '172.30.0.30';
 const AGENT_SENTINEL = 'agent-forged-guard-must-not-cross-host-pipe';
 const ATTACK_ROOT = `/tmp/gh-aw/guard-result-test-${process.pid}`;
 const WORKSPACE_FORGERY = `.awf-guard-result-${process.pid}`;
-const DIAGNOSTICS_DIR = `/tmp/awf-guard-result-diagnostics-${process.pid}`;
+const DIAGNOSTICS_DIR = `/tmp/guard-result-diagnostics-${process.pid}`;
 
 function spoofMountedChannels(): string[] {
   const forged = JSON.stringify({

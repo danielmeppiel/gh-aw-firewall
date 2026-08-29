@@ -52,6 +52,7 @@ export type GuardResultFailureReason =
   | 'malformed_proxy_reflect'
   | 'stale_proxy_reflect'
   | 'proxy_requests_in_flight'
+  | 'proxy_state_unstable'
   | 'workflow_failure'
   | 'other_local_guard'
   | 'local_proxy_response'
@@ -114,6 +115,7 @@ interface ProxyEvidence {
     effectiveMax: number;
     hardCap: number;
   };
+  requestGeneration: number;
   lastTerminalEvent: TerminalEvent | null;
   localGuardCount: number;
   upstreamHttp403Count: number;
@@ -1304,6 +1306,7 @@ function parseCapture(
         effectiveMax: credits.effective_max,
         hardCap: credits.hard_cap,
       },
+      requestGeneration: guard.requests.generation,
       lastTerminalEvent,
       localGuardCount: guard.local_guard_rejections.count,
       upstreamHttp403Count: guard.upstream_http_403.count,
@@ -1371,35 +1374,6 @@ export class GuardResultReporter {
     }
   }
 
-  export async function createGuardResultReporter(
-    config: WrapperConfig,
-    sink: GuardResultSink,
-    environment: NodeJS.ProcessEnv = process.env,
-  ): Promise<GuardResultReporter> {
-    if (!config.enableApiProxy) {
-      return new GuardResultReporter(config, sink, environment);
-    }
-    const executable = resolveTrustedDockerExecutable(config, environment);
-    const host = resolveTrustedDockerHost(config, environment);
-    const controlDirectory = createGuardResultControlDirectory(config, environment);
-    try {
-      await removeStaleAgentContainers(
-        executable,
-        buildTrustedDockerEnvironment(executable, host, controlDirectory),
-      );
-      return new GuardResultReporter(
-        config,
-        sink,
-        environment,
-        defaultReporterDependencies,
-        { executable, host, controlDirectory },
-      );
-    } catch (error) {
-      fs.rmSync(controlDirectory, { recursive: true, force: true });
-      throw error;
-    }
-  }
-
   async captureBeforeCleanup(
     workDir: string,
     phase: GuardResultCapturePhase,
@@ -1413,6 +1387,7 @@ export class GuardResultReporter {
       this.capture = { ok: false, reason: 'api_proxy_disabled' };
     } else {
       try {
+        let stableSignature: string | undefined;
         for (let attempt = 0; attempt < PROXY_QUIESCENCE_ATTEMPTS; attempt++) {
           const raw = await this.dependencies.readProxyReflect(
             workDir,
@@ -1424,10 +1399,26 @@ export class GuardResultReporter {
             this.expectedConfiguredMax,
             this.dependencies.now(),
           );
-          if (this.capture.ok
-            || this.capture.reason !== 'proxy_requests_in_flight'
-            || attempt === PROXY_QUIESCENCE_ATTEMPTS - 1) {
+          if (this.capture.ok) {
+            const evidence = this.capture.evidence;
+            const signature = JSON.stringify({
+              generation: evidence.requestGeneration,
+              terminalEventId: evidence.lastTerminalEvent?.event_id ?? null,
+              totalAiCredits: evidence.aiCredits.total,
+              localGuardCount: evidence.localGuardCount,
+              upstreamHttp403Count: evidence.upstreamHttp403Count,
+            });
+            if (signature === stableSignature) break;
+            stableSignature = signature;
+            if (attempt === PROXY_QUIESCENCE_ATTEMPTS - 1) {
+              this.capture = { ok: false, reason: 'proxy_state_unstable' };
+              break;
+            }
+          } else if (this.capture.reason !== 'proxy_requests_in_flight') {
             break;
+          } else {
+            stableSignature = undefined;
+            if (attempt === PROXY_QUIESCENCE_ATTEMPTS - 1) break;
           }
           await new Promise(resolve => setTimeout(
             resolve,
@@ -1593,5 +1584,34 @@ export class GuardResultReporter {
     if (this.trustedControlDirectory) {
       fs.rmSync(this.trustedControlDirectory, { recursive: true, force: true });
     }
+  }
+}
+
+export async function createGuardResultReporter(
+  config: WrapperConfig,
+  sink: GuardResultSink,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<GuardResultReporter> {
+  if (!config.enableApiProxy) {
+    return new GuardResultReporter(config, sink, environment);
+  }
+  const executable = resolveTrustedDockerExecutable(config, environment);
+  const host = resolveTrustedDockerHost(config, environment);
+  const controlDirectory = createGuardResultControlDirectory(config, environment);
+  try {
+    await removeStaleAgentContainers(
+      executable,
+      buildTrustedDockerEnvironment(executable, host, controlDirectory),
+    );
+    return new GuardResultReporter(
+      config,
+      sink,
+      environment,
+      defaultReporterDependencies,
+      { executable, host, controlDirectory },
+    );
+  } catch (error) {
+    fs.rmSync(controlDirectory, { recursive: true, force: true });
+    throw error;
   }
 }

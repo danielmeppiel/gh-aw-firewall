@@ -381,7 +381,7 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
 
   // Auto-detect split filesystem in DinD environments when no explicit prefix is set.
   // This probe runs a lightweight container to check if the daemon can see runner paths.
-  if (!config.dockerHostPathPrefix) {
+  if (!config.dockerHostPathPrefix && !guardResultReporter) {
     const probeResult = await probeSplitFilesystem(config.workDir);
     if (probeResult.prefix) {
       config.dockerHostPathPrefix = probeResult.prefix;

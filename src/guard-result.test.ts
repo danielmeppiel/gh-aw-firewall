@@ -446,6 +446,12 @@ describe('GuardResultReporter', () => {
         localEvent: terminalGuard,
         requestGeneration: 2,
         activeRequests: 0,
+      }))
+      .mockResolvedValueOnce(reflectJson({
+        terminal: terminalGuard,
+        localEvent: terminalGuard,
+        requestGeneration: 2,
+        activeRequests: 0,
       }));
     const instance = new GuardResultReporter(
       config(),
@@ -464,8 +470,35 @@ describe('GuardResultReporter', () => {
     await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
     await instance.emitAfterCleanup();
 
-    expect(readProxyReflect).toHaveBeenCalledTimes(2);
+    expect(readProxyReflect).toHaveBeenCalledTimes(3);
     expect(sink.records[0].classification).toBe('local_guard_rejection');
+  });
+
+  it('requires two matching zero-active snapshots before capture', async () => {
+    const sink = new MemorySink();
+    const readProxyReflect = jest.fn()
+      .mockResolvedValueOnce(reflectJson({ requestGeneration: 1 }))
+      .mockResolvedValueOnce(reflectJson({ requestGeneration: 2 }))
+      .mockResolvedValueOnce(reflectJson({ requestGeneration: 2 }));
+    const instance = new GuardResultReporter(
+      config(),
+      sink,
+      {},
+      {
+        now: () => NOW,
+        resolveDockerExecutable: () => '/usr/bin/docker',
+        resolveDockerHost: () => 'unix:///run/docker.sock',
+        createControlDirectory: () => '/secure/guard-control',
+        readProxyReflect,
+        verifyContainersRemoved: async () => true,
+      },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(readProxyReflect).toHaveBeenCalledTimes(3);
+    expect(sink.records[0].classification).toBe('below_limit');
   });
 
   it('retains authentic evidence while marking cleanup failure', async () => {

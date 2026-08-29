@@ -42,10 +42,14 @@ The contract also rejects external agent runtimes, all host access, and custom
 mounts that expose host procfs, runtime sockets, or the host Docker CLI
 configuration.
 
-`HOME` points to a random mode-`0700` control directory under a validated
-runner-runtime directory outside `/tmp`, the workspace, session state, and all
-custom agent mounts. It is removed after cleanup verification and before result
-emission. Host access is rejected entirely while this contract is active.
+`HOME` points to a mode-`0700` control directory under a validated
+runner-runtime directory outside `/tmp`, the workspace, session state, home
+tool directories, system binds, and all custom agent mounts. A fixed directory
+name serializes guarded invocations on the runner, and stale agent containers
+are removed through the pinned Docker control path before sensitive
+configuration is written. The directory is removed after cleanup verification
+and before result emission. Host access is rejected entirely while this
+contract is active.
 
 AWF immediately transfers the output descriptor to a minimal AWF-owned writer
 process and closes its own copy. Docker and Compose children therefore cannot
@@ -83,6 +87,11 @@ local guard decision, upstream response, rate limit, validation rejection, and
 transport abort receives a proxy-generated event UUID and monotonically
 increasing sequence. Client request IDs are included only for diagnostics; they
 do not authorize a classification.
+
+The ledger also tracks active request generations. After the agent exits, AWF
+waits for zero active requests and requires two consecutive snapshots with the
+same generation, terminal event, counters, and authoritative credit total.
+In-flight or unstable state remains an ordinary indeterminate failure.
 
 After the host observes the agent exit, AWF reads `/reflect` from the still-live
 API-proxy process with `docker exec`. It validates:

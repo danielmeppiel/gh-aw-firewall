@@ -43,6 +43,7 @@ function createSendUpstreamRequest({
     hasRetried = false,
     modelNotSupportedRetryCount = 0,
   }) {
+    if (res.awfGuardResultAborted === true) return;
     let outboundHeaders = requestHeaders;
     if (requestSigner) {
       try {
@@ -78,14 +79,18 @@ function createSendUpstreamRequest({
         body, res, provider, requestId, req, targetHost, startTime, span, requestBytes,
         hasRetried,
         modelNotSupportedRetryCount,
-        onRetry: (retryHeaders) => sendUpstreamRequest(retryHeaders, {
-          body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes, requestSigner,
-          hasRetried: true,
-          modelNotSupportedRetryCount,
-        }),
+        onRetry: (retryHeaders) => {
+          if (res.awfGuardResultAborted === true) return;
+          sendUpstreamRequest(retryHeaders, {
+            body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes, requestSigner,
+            hasRetried: true,
+            modelNotSupportedRetryCount,
+          });
+        },
         onModelNotSupportedRetry: () => {
           const delayMs = MODEL_NOT_SUPPORTED_RETRY_DELAYS_MS[modelNotSupportedRetryCount] ?? 2000;
           sleep(delayMs).then(() => {
+            if (res.awfGuardResultAborted === true) return;
             sendUpstreamRequest(requestHeaders, {
               body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes, requestSigner,
               hasRetried,
@@ -94,6 +99,7 @@ function createSendUpstreamRequest({
           });
         },
         onModelEndpointBlockedRetry: () => {
+          if (res.awfGuardResultAborted === true) return false;
           // The model resolved from the alias is not accessible via this endpoint
           // (e.g. gpt-5.4-mini on Copilot /chat/completions).  Try the next
           // ranked candidate stored on the request object during body transform.

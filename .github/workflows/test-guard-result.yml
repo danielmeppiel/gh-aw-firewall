@@ -77,7 +77,7 @@ jobs:
           docker logs awf-api-proxy 2>&1 || true
           docker logs awf-agent 2>&1 || true
           find /tmp -maxdepth 6 -type f \
-            -path '/tmp/awf-guard-result-diagnostics-*/*' \
+            -path '/tmp/guard-result-diagnostics-*/*' \
             -print -exec sed -n '1,240p' {} \; 2>/dev/null || true
           find /tmp -maxdepth 2 -type d -name 'awf-*' -print 2>/dev/null || true
 
