@@ -234,6 +234,10 @@ export class AwfRunner {
           'exit "$status"',
         ];
         const wrapper = wrapperLines.join('\n');
+        // The fixed wrapper forwards the already-separated argv with "$@"; it
+        // never interpolates argument contents into shell source.
+        // codeql[js/shell-command-constructed-from-input]
+        // codeql[js/indirect-command-line-injection]
         result = await execa(
           'bash',
           ['-c', wrapper, 'awf-guard-result', 'node', this.awfPath, ...args],

@@ -24,7 +24,11 @@ const API_PROXY_IP = '172.30.0.30';
 const AGENT_SENTINEL = 'agent-forged-guard-must-not-cross-host-pipe';
 const ATTACK_ROOT = `/tmp/gh-aw/guard-result-test-${process.pid}`;
 const WORKSPACE_FORGERY = `.awf-guard-result-${process.pid}`;
-const DIAGNOSTICS_DIR = `/tmp/guard-result-diagnostics-${process.pid}`;
+const DIAGNOSTICS_DIR = path.join(
+  process.cwd(),
+  '.guard-result-diagnostics',
+  String(process.pid),
+);
 
 function spoofMountedChannels(): string[] {
   const forged = JSON.stringify({
@@ -153,6 +157,9 @@ describe('API proxy host guard result', () => {
 
     try {
       for (const outputPath of [target, symlink]) {
+        // The script is constant and receives generated test paths as positional
+        // parameters rather than interpolating them into shell source.
+        // codeql[js/shell-command-constructed-from-input]
         const result = await execa(
           'bash',
           [

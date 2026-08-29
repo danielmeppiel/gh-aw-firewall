@@ -76,8 +76,7 @@ jobs:
           docker logs awf-squid 2>&1 || true
           docker logs awf-api-proxy 2>&1 || true
           docker logs awf-agent 2>&1 || true
-          find /tmp -maxdepth 6 -type f \
-            -path '/tmp/guard-result-diagnostics-*/*' \
+          find "$GITHUB_WORKSPACE/.guard-result-diagnostics" -maxdepth 6 -type f \
             -print -exec sed -n '1,240p' {} \; 2>/dev/null || true
           find /tmp -maxdepth 2 -type d -name 'awf-*' -print 2>/dev/null || true
 
@@ -86,3 +85,4 @@ jobs:
         run: |
           docker rm -f awf-guard-result-upstream 2>/dev/null || true
           ./scripts/ci/cleanup.sh || true
+          rm -rf "$GITHUB_WORKSPACE/.guard-result-diagnostics"

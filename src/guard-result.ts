@@ -306,6 +306,7 @@ export type GuardResultDockerHost =
   | { kind: 'tcp'; value: string; hostname: 'localhost' | '127.0.0.1'; port: number };
 
 export function parseGuardResultDockerHost(value: string): GuardResultDockerHost {
+  // eslint-disable-next-line no-control-regex
   if (!value
     || value.startsWith('-')
     || /[\u0000-\u0020\u007f]/.test(value)
@@ -1053,6 +1054,7 @@ function parseTimestamp(value: unknown): { text: string; time: number } | null {
 }
 
 function safeString(value: unknown, maxLength: number): value is string {
+  // eslint-disable-next-line no-control-regex
   return typeof value === 'string'
     && value.length > 0
     && value.length <= maxLength
