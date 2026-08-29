@@ -1453,8 +1453,10 @@ export class GuardResultReporter {
     }
 
     if (phase === 'startup_failure') {
-      this.workflowFailure = !this.capture.ok
-        && this.capture.reason === 'proxy_startup_failure'
+      const capture = this.capture;
+      this.workflowFailure = capture
+        && !capture.ok
+        && capture.reason === 'proxy_startup_failure'
         ? 'proxy_startup_failure'
         : 'container_startup_failure';
     }
