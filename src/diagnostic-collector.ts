@@ -52,6 +52,7 @@ export async function collectDiagnosticLogs(workDir: string): Promise<void> {
       const result = await execa(getAwfDockerExecutable(), ['logs', '--tail', '200', container], {
         reject: false,
         env: getLocalDockerEnv(),
+        extendEnv: false,
       });
       if (result.exitCode === 0) {
         const combined = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
@@ -67,7 +68,7 @@ export async function collectDiagnosticLogs(workDir: string): Promise<void> {
       const result = await execa(
         getAwfDockerExecutable(),
         ['inspect', '--format', '{{.State.ExitCode}} {{.State.Error}}', container],
-        { reject: false, env: getLocalDockerEnv() }
+        { reject: false, env: getLocalDockerEnv(), extendEnv: false }
       );
       const state = result.stdout.trim();
       if (state) {
@@ -81,7 +82,7 @@ export async function collectDiagnosticLogs(workDir: string): Promise<void> {
       const result = await execa(
         getAwfDockerExecutable(),
         ['inspect', '--format', '{{json .Mounts}}', container],
-        { reject: false, env: getLocalDockerEnv() }
+        { reject: false, env: getLocalDockerEnv(), extendEnv: false }
       );
       const mounts = result.stdout.trim();
       if (mounts && mounts !== 'null') {

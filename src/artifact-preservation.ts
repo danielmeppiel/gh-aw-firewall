@@ -108,7 +108,7 @@ export function preserveIptablesAudit(
         const result = execa.sync(
           getAwfDockerExecutable(),
           ['cp', source, destination],
-          { env: getLocalDockerEnv(), reject: false },
+          { env: getLocalDockerEnv(), extendEnv: false, reject: false },
         );
         if (result.exitCode === 0) {
           logger.debug(`Copied enclave MCP server ${auditFile.source} to audit directory`);
@@ -130,7 +130,7 @@ export function preserveIptablesAudit(
           `${ENCLAVE_MCP_SERVER_CONTAINER_NAME}:/var/log/awf-enclave/${ENCLAVE_SESSION_DIR}`,
           destination,
         ],
-        { env: getLocalDockerEnv(), reject: false },
+        { env: getLocalDockerEnv(), extendEnv: false, reject: false },
       );
       if (result.exitCode === 0) {
         logger.debug('Copied enclave agent sessions to audit directory');

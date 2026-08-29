@@ -24,7 +24,12 @@ import { applyConfigFilePrecedence } from './preflight';
 import { registerSignalHandlers } from './signal-handler';
 import { validateOptions } from './validate-options';
 import { probeSplitFilesystem } from '../dind-probe';
-import { assertTopologySupported, connectTopologyContainers } from '../topology';
+import {
+  assertTopologySupported,
+  connectTopologyContainers,
+  disconnectTopologyContainers,
+  TOPOLOGY_NETWORK_NAME,
+} from '../topology';
 import { runDindBootstrap } from '../dind-bootstrap';
 import { adaptExternalRuntimeBackend } from '../external-runtime-backend';
 import type { ExternalAgentRuntimeBackend } from '../external-runtime-backend';
@@ -197,6 +202,14 @@ function buildCleanupFn(
           logger.warn('Failed to write the incomplete enclave audit marker.', error);
         }
       }
+      if (!config.keepContainers
+        && config.networkIsolation
+        && config.topologyAttach?.length) {
+        await disconnectTopologyContainers(
+          TOPOLOGY_NETWORK_NAME,
+          config.topologyAttach,
+        );
+      }
       await stopContainers(config.workDir, config.keepContainers);
     }
 
@@ -321,6 +334,7 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
         setAwfDockerEnvironment(buildTrustedDockerEnvironment(
           guardResultReporter.trustedDockerExecutable,
           guardResultReporter.trustedDockerHost,
+          config.workDir,
         ));
       }
     }
@@ -481,6 +495,7 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
     logger.error('Fatal error:', error);
     try {
       await performCleanup();
+      await guardResultReporter?.verifyAfterCleanup();
     } catch (cleanupError) {
       guardResultReporter?.markCleanupFailed();
       logger.error('Cleanup failed:', cleanupError);

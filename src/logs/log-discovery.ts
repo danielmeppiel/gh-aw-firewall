@@ -157,7 +157,7 @@ async function isContainerRunning(containerName: string): Promise<boolean> {
       `name=^${containerName}$`,
       '--format',
       '{{.Names}}',
-    ], { env: getLocalDockerEnv() });
+    ], { env: getLocalDockerEnv(), extendEnv: false });
     return stdout.trim() === containerName;
   } catch {
     return false;

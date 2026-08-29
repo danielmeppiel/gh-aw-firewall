@@ -180,7 +180,7 @@ export async function loadAllLogs(source: LogSource): Promise<ParsedLogEntry[]> 
         source.containerName,
         'cat',
         '/var/log/squid/access.log',
-      ], { env: getLocalDockerEnv() });
+      ], { env: getLocalDockerEnv(), extendEnv: false });
       content = result.stdout;
     } catch (error) {
       logger.debug(`Failed to read from container: ${error}`);

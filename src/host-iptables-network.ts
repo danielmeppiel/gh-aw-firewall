@@ -18,7 +18,7 @@ export async function ensureFirewallNetwork(): Promise<{
   // Check if network already exists
   let networkExists = false;
   try {
-    await execa(getAwfDockerExecutable(), ['network', 'inspect', NETWORK_NAME], { env: getLocalDockerEnv() });
+    await execa(getAwfDockerExecutable(), ['network', 'inspect', NETWORK_NAME], { env: getLocalDockerEnv(), extendEnv: false });
     networkExists = true;
     logger.debug(`Network '${NETWORK_NAME}' already exists`);
   } catch {
@@ -36,7 +36,7 @@ export async function ensureFirewallNetwork(): Promise<{
       NETWORK_SUBNET,
       '--opt',
       'com.docker.network.bridge.name=fw-bridge',
-    ], { env: getLocalDockerEnv() });
+    ], { env: getLocalDockerEnv(), extendEnv: false });
     logger.success(`Created network '${NETWORK_NAME}' with bridge 'fw-bridge'`);
   }
 

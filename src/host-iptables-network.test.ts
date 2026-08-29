@@ -17,7 +17,11 @@ describe('host-iptables (network)', () => {
     };
 
     const expectNetworkInspectCalled = (): void => {
-      expect(mockedExeca).toHaveBeenCalledWith('docker', ['network', 'inspect', NETWORK_NAME], { env: expect.any(Object) });
+      expect(mockedExeca).toHaveBeenCalledWith(
+        'docker',
+        ['network', 'inspect', NETWORK_NAME],
+        expect.objectContaining({ env: expect.any(Object), extendEnv: false }),
+      );
     };
 
     it('should return network config when network already exists', async () => {
@@ -61,7 +65,7 @@ describe('host-iptables (network)', () => {
         NETWORK_SUBNET,
         '--opt',
         'com.docker.network.bridge.name=fw-bridge',
-      ], { env: expect.any(Object) });
+      ], expect.objectContaining({ env: expect.any(Object), extendEnv: false }));
     });
   });
 });

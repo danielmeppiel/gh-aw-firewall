@@ -14,6 +14,7 @@ jest.mock('../redact-secrets');
 jest.mock('../option-parsers');
 jest.mock('../dind-probe');
 jest.mock('../dind-bootstrap');
+jest.mock('../topology');
 jest.mock('./preflight');
 jest.mock('./signal-handler');
 jest.mock('./validate-options');

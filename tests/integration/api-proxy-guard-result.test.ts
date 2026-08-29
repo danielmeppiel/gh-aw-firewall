@@ -15,7 +15,10 @@ import * as path from 'path';
 import type { GuardResultRecord } from '../../src/guard-result';
 import { createRunner, type AwfResult, type AwfRunner } from '../fixtures/awf-runner';
 import { cleanup } from '../fixtures/cleanup';
-import { GuardResultUpstream } from '../fixtures/guard-result-upstream';
+import {
+  GUARD_RESULT_UPSTREAM_HOST,
+  GuardResultUpstream,
+} from '../fixtures/guard-result-upstream';
 
 const API_PROXY_IP = '172.30.0.30';
 const AGENT_SENTINEL = 'agent-forged-guard-must-not-cross-host-pipe';
@@ -72,6 +75,12 @@ async function expectTopologyRemoved(): Promise<void> {
     );
     expect(result.exitCode).not.toBe(0);
   }
+  const network = await execa(
+    'docker',
+    ['network', 'inspect', 'awf-net'],
+    { reject: false },
+  );
+  expect(network.exitCode).not.toBe(0);
 }
 
 async function removeLateDockerShim(): Promise<void> {
@@ -127,8 +136,8 @@ describe('API proxy host guard result', () => {
 
   afterAll(async () => {
     await persistDiagnosticsBeforeCleanup();
-    await cleanup(false);
     await upstream.stop();
+    await cleanup(false);
     await fs.rm(path.join(process.cwd(), WORKSPACE_FORGERY), { force: true });
     await fs.rm(ATTACK_ROOT, { recursive: true, force: true });
   });
@@ -172,10 +181,11 @@ describe('API proxy host guard result', () => {
 
   test('survives teardown and rejects mounted-path, exit, stale, and provider-403 spoofing', async () => {
     const common = {
-      allowDomains: ['localhost'],
+      allowDomains: [GUARD_RESULT_UPSTREAM_HOST],
       enableApiProxy: true,
       skipPull: true,
-      openaiApiTarget: 'host.docker.internal',
+      openaiApiTarget: GUARD_RESULT_UPSTREAM_HOST,
+      topologyAttach: [GUARD_RESULT_UPSTREAM_HOST],
       maxAiCredits: 0.1,
       captureGuardResult: true,
       proxyLogsDir: `${ATTACK_ROOT}/firewall-logs`,

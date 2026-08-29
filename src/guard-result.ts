@@ -50,7 +50,7 @@ export type GuardResultFailureReason =
   | 'threshold_reached_without_rejection'
   | 'guard_rejection_without_agent_failure';
 
-type CleanupStatus = 'succeeded' | 'failed';
+type CleanupStatus = 'succeeded' | 'failed' | 'skipped';
 export type GuardResultCapturePhase = 'post_agent' | 'startup_failure';
 
 interface InvocationIdentity {
@@ -342,6 +342,7 @@ function buildAgentWritableRoots(
   dependencies: DockerPathDependencies,
 ): string[] {
   const roots = [
+    '/tmp',
     dependencies.tmpdir(),
     config.workDir,
     config.sessionStateDir,
@@ -406,7 +407,22 @@ export function resolveTrustedDockerHost(
 export function buildTrustedDockerEnvironment(
   dockerExecutable: string,
   dockerHost: string,
+  workDir: string,
 ): NodeJS.ProcessEnv {
+  const dockerHome = path.join(workDir, 'guard-result-docker-home');
+  if (!fs.existsSync(dockerHome)) {
+    fs.mkdirSync(dockerHome, { recursive: true, mode: 0o700 });
+  }
+  const homeStats = fs.lstatSync(dockerHome);
+  const canonicalDockerHome = fs.realpathSync(dockerHome);
+  if (!homeStats.isDirectory()
+    || homeStats.isSymbolicLink()
+    || canonicalDockerHome !== path.resolve(dockerHome)
+    || (homeStats.mode & 0o077) !== 0) {
+    throw new Error(
+      'Invalid AWF guard-result configuration: protected Docker home is not a private directory',
+    );
+  }
   const searchDirectories = [
     path.dirname(dockerExecutable),
     '/usr/local/sbin',
@@ -417,7 +433,7 @@ export function buildTrustedDockerEnvironment(
     '/bin',
   ];
   return {
-    HOME: getRealUserHome(),
+    HOME: canonicalDockerHome,
     PATH: [...new Set(searchDirectories)].join(path.delimiter),
     DOCKER_HOST: dockerHost,
   };
@@ -514,28 +530,29 @@ export function assertGuardResultTrustBoundary(
       );
     }
   }
-
-  const dockerApiPorts = [2375, 2376, 2377, 4243, 4244];
-  for (const specification of [
-    config.allowHostPorts,
-    config.allowHostServicePorts,
-  ].filter((value): value is string => Boolean(value))) {
-    const exposesDockerApi = specification.split(',').some((entry) => {
-      const [startText, endText = startText] = entry.trim().split('-');
-      const start = Number(startText);
-      const end = Number(endText);
-      return dockerApiPorts.some((port) => (
-        Number.isInteger(start)
-        && Number.isInteger(end)
-        && start <= port
-        && port <= end
-      ));
-    });
-    if (exposesDockerApi) {
+  const composeOverrideNames = new Set([
+    ...Object.keys(environment),
+    ...Object.keys(envFile),
+    ...Object.keys(config.additionalEnv ?? {}),
+  ].filter((name) => name.startsWith('COMPOSE_')));
+  for (const name of composeOverrideNames) {
+    const value = config.additionalEnv?.[name]?.trim()
+      || envFile[name]?.trim()
+      || environment[name]?.trim();
+    if (value) {
       throw new Error(
-        'Invalid AWF guard-result configuration: host access exposes a Docker API port to the agent',
+        `Invalid AWF guard-result configuration: ${name} is incompatible with the frozen Docker control path`,
       );
     }
+  }
+
+  if (config.enableHostAccess
+    || config.localhostDetected
+    || config.allowHostPorts
+    || config.allowHostServicePorts) {
+    throw new Error(
+      'Invalid AWF guard-result configuration: host access cannot be proven free of container-runtime control endpoints',
+    );
   }
 
   let configuredDockerSocketPath: string | undefined;
@@ -593,6 +610,30 @@ export function assertGuardResultTrustBoundary(
     throw new Error(
       'Invalid AWF guard-result configuration: workspace exposes the Docker CLI configuration to the agent',
     );
+  }
+  const canonicalWorkDir = canonicalizeForComparison(
+    config.workDir,
+    defaultDockerPathDependencies,
+  );
+  const agentVisibleSources = [
+    ['workspace', workspacePath],
+    ['session state', config.sessionStateDir],
+    ...(config.volumeMounts ?? []).map((mount) => [
+      'custom mount',
+      mount.split(':', 1)[0],
+    ]),
+  ] as Array<[string, string | undefined]>;
+  for (const [label, source] of agentVisibleSources) {
+    if (!source) continue;
+    const canonicalSource = canonicalizeForComparison(
+      source,
+      defaultDockerPathDependencies,
+    );
+    if (isPathAncestorOrSame(canonicalSource, canonicalWorkDir)) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: ${label} source ${source} aliases the protected AWF work directory`,
+      );
+    }
   }
   for (const mount of config.volumeMounts ?? []) {
     const source = mount.split(':', 1)[0].replace(/\/+$/, '') || '/';
@@ -762,6 +803,7 @@ export async function readApiProxyReflect(
     ['exec', API_PROXY_CONTAINER_NAME, 'node', '-e', REFLECT_SCRIPT],
     {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       encoding: 'utf8',
       reject: false,
       timeout: REFLECT_TIMEOUT_MS,
@@ -787,6 +829,7 @@ async function verifyAwfContainersRemoved(
     ['ps', '-aq', '--filter', `name=^/${containerName}$`],
     {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       reject: false,
       timeout: REFLECT_TIMEOUT_MS,
     },
@@ -1038,11 +1081,10 @@ function parseCapture(
     && lastUpstreamHttp403?.event_id !== lastTerminalEvent.event_id) {
     return { ok: false, reason: 'malformed_proxy_reflect' };
   }
-  const priorEvents = [
-    lastLocalGuard,
-    lastAiCreditsLimit,
-    lastUpstreamHttp403,
-  ].filter((event): event is TerminalEvent => event !== null);
+  const priorEvents: TerminalEvent[] = [];
+  if (lastLocalGuard) priorEvents.push(lastLocalGuard);
+  if (lastAiCreditsLimit) priorEvents.push(lastAiCreditsLimit);
+  if (lastUpstreamHttp403) priorEvents.push(lastUpstreamHttp403);
   if ((priorEvents.length > 0 && lastTerminalEvent === null)
     || (lastTerminalEvent !== null
       && priorEvents.some((event) => (
@@ -1113,7 +1155,7 @@ export class GuardResultReporter {
   private capture: CaptureResult | undefined;
   private capturedAt: string | null = null;
   private agentExitCode: number | null = null;
-  private cleanupStatus: CleanupStatus = 'succeeded';
+  private cleanupStatus: CleanupStatus;
   private workflowFailure: GuardResultFailureReason | null = null;
   private emitted = false;
 
@@ -1132,6 +1174,7 @@ export class GuardResultReporter {
     this.apiProxyEnabled = config.enableApiProxy === true;
     this.expectedConfiguredMax = config.maxAiCredits ?? null;
     this.keepContainers = config.keepContainers === true;
+    this.cleanupStatus = this.keepContainers ? 'skipped' : 'succeeded';
     this.sink = sink;
     this.dependencies = dependencies;
     this.trustedDockerExecutable = this.apiProxyEnabled
@@ -1236,6 +1279,12 @@ export class GuardResultReporter {
 
     const { evidence } = this.capture;
     const terminal = evidence.lastTerminalEvent;
+    if (terminal?.kind === 'local_response') {
+      return {
+        classification: 'indeterminate',
+        reason: 'local_proxy_response',
+      };
+    }
     if (terminal?.kind === 'local_guard') {
       if (terminal.type !== 'ai_credits_limit_exceeded') {
         return { classification: 'indeterminate', reason: 'other_local_guard' };
@@ -1244,12 +1293,6 @@ export class GuardResultReporter {
         return {
           classification: 'indeterminate',
           reason: 'guard_rejection_without_agent_failure',
-        };
-      }
-      if (terminal?.kind === 'local_response') {
-        return {
-          classification: 'indeterminate',
-          reason: 'local_proxy_response',
         };
       }
       return {

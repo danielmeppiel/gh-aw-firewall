@@ -54,6 +54,7 @@ function resolveLocalImageId(imageRef: string): string | undefined {
   try {
     const result = execa.sync(getAwfDockerExecutable(), ['image', 'inspect', '--format', '{{.Id}}', imageRef], {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       reject: false,
     });
     if (result.exitCode !== 0) return undefined;
@@ -157,7 +158,7 @@ export function fixArtifactPermissionsForRootless(
           '-c',
           'chown -R "$TUID:$TGID" /fix 2>/dev/null; chmod -R a+rwX /fix',
         ],
-        { env: getLocalDockerEnv(), reject: false },
+        { env: getLocalDockerEnv(), extendEnv: false, reject: false },
       );
 
       if (result.exitCode !== 0) {

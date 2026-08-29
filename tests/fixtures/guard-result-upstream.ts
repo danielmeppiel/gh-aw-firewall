@@ -6,7 +6,8 @@ import * as path from 'path';
 const API_PROXY_IMAGE = 'ghcr.io/github/gh-aw-firewall/api-proxy:latest';
 const API_PROXY_BASE_IMAGE = 'ghcr.io/github/gh-aw-firewall/api-proxy:guard-result-base';
 const UPSTREAM_IMAGE = 'awf-guard-result-upstream:test';
-const UPSTREAM_CONTAINER = 'awf-guard-result-upstream';
+export const GUARD_RESULT_UPSTREAM_HOST = 'awf-guard-result-upstream';
+const UPSTREAM_CONTAINER = GUARD_RESULT_UPSTREAM_HOST;
 
 const SERVER_SOURCE = `
 'use strict';
@@ -42,6 +43,7 @@ FROM node:22.23.2-alpine3.24
 WORKDIR /app
 COPY server.js server.key server.crt ./
 EXPOSE 443
+HEALTHCHECK --interval=200ms --timeout=1s --retries=30 CMD node -e "require('https').get({host:'127.0.0.1',port:443,path:'/usage',rejectUnauthorized:false},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
 CMD ["node", "server.js"]
 `.trimStart();
 
@@ -69,8 +71,8 @@ export class GuardResultUpstream {
       '-days', '2',
       '-keyout', keyPath,
       '-out', certPath,
-      '-subj', '/CN=host.docker.internal',
-      '-addext', 'subjectAltName=DNS:host.docker.internal',
+      '-subj', `/CN=${UPSTREAM_CONTAINER}`,
+      '-addext', `subjectAltName=DNS:${UPSTREAM_CONTAINER}`,
       '-addext', 'basicConstraints=critical,CA:TRUE',
       '-addext', 'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign',
       '-addext', 'extendedKeyUsage=serverAuth',
@@ -102,20 +104,16 @@ export class GuardResultUpstream {
       'run',
       '-d',
       '--name', UPSTREAM_CONTAINER,
-      '-p', '443:443',
       UPSTREAM_IMAGE,
     ]);
 
     for (let attempt = 0; attempt < 30; attempt++) {
-      const probe = await execa('curl', [
-        '--fail',
-        '--silent',
-        '--show-error',
-        '--cacert', certPath,
-        '--resolve', 'host.docker.internal:443:127.0.0.1',
-        'https://host.docker.internal/usage',
-      ], { reject: false });
-      if (probe.exitCode === 0) return;
+      const probe = await execa(
+        'docker',
+        ['inspect', '--format', '{{.State.Health.Status}}', UPSTREAM_CONTAINER],
+        { reject: false },
+      );
+      if (probe.exitCode === 0 && probe.stdout.trim() === 'healthy') return;
       await new Promise(resolve => setTimeout(resolve, 200));
     }
     throw new Error('Local guard-result upstream did not become ready');

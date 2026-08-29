@@ -35,6 +35,7 @@ export async function didContainerFailStartup(errorMsg: string, containerName: s
       {
         reject: false,
         env: getLocalDockerEnv(),
+        extendEnv: false,
       }
     );
 
@@ -59,6 +60,7 @@ export async function logContainerLogsToStderr(containerName: string): Promise<v
     const result = await execa(getAwfDockerExecutable(), ['logs', '--tail', '50', containerName], {
       reject: false,
       env: getLocalDockerEnv(),
+      extendEnv: false,
     });
     // Only emit stdout/stderr from a successful docker logs invocation.
     // When the container does not exist, docker logs exits non-zero and writes
@@ -92,6 +94,7 @@ export async function detectDnsResolutionFailure(containerName: string): Promise
     const result = await execa(getAwfDockerExecutable(), ['logs', '--tail', '50', containerName], {
       reject: false,
       env: getLocalDockerEnv(),
+      extendEnv: false,
     });
     if (result.exitCode !== 0) {
       return null;

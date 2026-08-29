@@ -67,7 +67,7 @@ export function generateHostsFileMount(
       const { stdout } = execa.sync(getAwfDockerExecutable(), [
         'network', 'inspect', 'bridge',
         '-f', '{{(index .IPAM.Config 0).Gateway}}'
-      ], { timeout: 5000, maxBuffer: 1024, env: getLocalDockerEnv() });
+      ], { timeout: 5000, maxBuffer: 1024, env: getLocalDockerEnv(), extendEnv: false });
       const hostGatewayIp = stdout.trim();
       const ipv4Regex = /^(\d{1,3}\.){3}\d{1,3}$/;
       if (hostGatewayIp && ipv4Regex.test(hostGatewayIp)) {

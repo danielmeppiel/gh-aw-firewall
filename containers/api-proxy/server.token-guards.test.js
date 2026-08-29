@@ -11,6 +11,7 @@ const {
   makeReq: makeReqFactory,
   makeRes,
   makeProxyReq,
+  makeProxyRes,
   getStructuredLogs,
   setupServerTestEnv,
   flushPromises,
@@ -367,6 +368,40 @@ describe('proxyRequest max-ai-credits guard', () => {
 
     expect(httpsRequestSpy).toHaveBeenCalledTimes(1);
     expect(res.writeHead).not.toHaveBeenCalledWith(400, expect.anything());
+  });
+
+  it('orders terminal events by response completion under concurrent requests', async () => {
+    const cycle = createMockUpstreamCycle(https);
+    const slowReq = makeReq();
+    const slowRes = makeRes();
+    proxyRequest(slowReq, slowRes, 'api.openai.com', { Authorization: '******' }, 'openai');
+    slowReq.emit('end');
+    await flushPromises();
+
+    const slowUpstream = makeProxyRes(200);
+    cycle.responseHandler(slowUpstream);
+    require('./guards/ai-credits-guard').applyAiCreditsUsage(
+      { input_tokens: 1000, output_tokens: 500 },
+      'gpt-5-mini',
+    );
+
+    const guardedReq = makeReq();
+    const guardedRes = makeRes();
+    proxyRequest(guardedReq, guardedRes, 'api.openai.com', { Authorization: '******' }, 'openai');
+    guardedReq.emit('end');
+    await flushPromises();
+    expect(reflectEndpoints().guard_result.last_terminal_event)
+      .toEqual(expect.objectContaining({
+        kind: 'local_guard',
+        type: 'ai_credits_limit_exceeded',
+      }));
+
+    slowUpstream.emit('end');
+    expect(reflectEndpoints().guard_result.last_terminal_event)
+      .toEqual(expect.objectContaining({
+        kind: 'upstream_response',
+        status_code: 200,
+      }));
   });
 });
 

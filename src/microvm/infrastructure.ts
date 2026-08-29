@@ -61,6 +61,7 @@ const defaultDependencies: MicrovmInfrastructureDependencies = {
   inspectNetwork: async () => {
     const result = await execa(getAwfDockerExecutable(), ['network', 'inspect', NETWORK_NAME], {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       reject: false,
       timeout: 10_000,
     });

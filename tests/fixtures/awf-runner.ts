@@ -37,6 +37,7 @@ export interface AwfOptions {
   captureGuardResult?: boolean; // Capture the internal anonymous-pipe result on fd 3
   closeGuardResultReader?: boolean; // Close the anonymous-pipe reader before AWF emits
   proxyLogsDir?: string; // Host path used for Squid and API-proxy logs
+  topologyAttach?: string[]; // Trusted external containers to attach to awf-net
 }
 
 export interface AwfResult {
@@ -106,6 +107,9 @@ export class AwfRunner {
     }
     if (options.proxyLogsDir) {
       args.push('--proxy-logs-dir', options.proxyLogsDir);
+    }
+    for (const containerName of options.topologyAttach ?? []) {
+      args.push('--topology-attach', containerName);
     }
 
     // Add volume mounts
@@ -215,7 +219,7 @@ export class AwfRunner {
 
     try {
       if (options.captureGuardResult || options.closeGuardResultReader) {
-        const wrapper = options.closeGuardResultReader ? [
+        const wrapperLines = options.closeGuardResultReader ? [
           'set +e',
           'AWF_GUARD_RESULT_FD=3 "$@" 3> >(exit 0) 1>&2',
           'status=$?',
@@ -228,7 +232,8 @@ export class AwfRunner {
           'status=$?',
           'wait',
           'exit "$status"',
-        ].join('\n');
+        ];
+        const wrapper = wrapperLines.join('\n');
         result = await execa(
           'bash',
           ['-c', wrapper, 'awf-guard-result', 'node', this.awfPath, ...args],

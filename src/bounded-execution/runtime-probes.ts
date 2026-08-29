@@ -14,6 +14,7 @@ export type SbxAvailabilityQuery = () => Promise<boolean>;
 export const defaultDockerRuntimeQuery: DockerRuntimeQuery = async (runtimeName) => {
   const result = await execa(getAwfDockerExecutable(), ['info', '--format', '{{json .Runtimes}}'], {
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: false,
     timeout: 30_000,
   });
@@ -29,6 +30,7 @@ export const defaultDockerRuntimeQuery: DockerRuntimeQuery = async (runtimeName)
 export const defaultDockerAvailabilityQuery: DockerAvailabilityQuery = async () => {
   const result = await execa(getAwfDockerExecutable(), ['info', '--format', '{{.ServerVersion}}'], {
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: false,
     timeout: 30_000,
   });

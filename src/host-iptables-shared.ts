@@ -58,7 +58,7 @@ export async function getNetworkBridgeName(): Promise<string | null> {
       NETWORK_NAME,
       '-f',
       '{{index .Options "com.docker.network.bridge.name"}}',
-    ], { env: getLocalDockerEnv() });
+    ], { env: getLocalDockerEnv(), extendEnv: false });
     const bridgeName = stdout.trim();
     return bridgeName || null;
   } catch (error) {
@@ -76,7 +76,7 @@ export async function getDockerBridgeGateway(): Promise<string | null> {
     const { stdout } = await execa(getAwfDockerExecutable(), [
       'network', 'inspect', 'bridge',
       '-f', '{{(index .IPAM.Config 0).Gateway}}',
-    ], { env: getLocalDockerEnv() });
+    ], { env: getLocalDockerEnv(), extendEnv: false });
     const gateway = stdout.trim();
     if (!gateway) return null;
     // Validate IPv4 format before using in iptables rules

@@ -99,6 +99,9 @@ the record retains authentic proxy evidence and sets `cleanup.status` to
 record, which callers must treat as an ordinary failure rather than a guard
 authorization.
 
+With `--keep-containers`, `cleanup.status` is `skipped`, never `succeeded`, so a
+consumer cannot authorize the result as a completed guarded teardown.
+
 After normal cleanup, AWF uses the frozen Docker executable to confirm the
 guarded proxy, agent, init, and Squid containers are absent. This prevents a
 writable earlier `PATH` entry from turning a no-op Docker shim into a successful

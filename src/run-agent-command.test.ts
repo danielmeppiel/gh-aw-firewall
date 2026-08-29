@@ -63,6 +63,7 @@ describe('runAgentCommand', () => {
     expect(mockExecaFn.mock.calls).not.toHaveLength(0);
     for (const call of mockExecaFn.mock.calls) {
       expect(call[0]).toBe('/usr/bin/docker');
+      expect(call[2]).toEqual(expect.objectContaining({ extendEnv: false }));
     }
   });
 

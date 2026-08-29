@@ -3,7 +3,10 @@
 const { createLogRequestCompletion, createLogUpstreamAuthError, buildCopilotAuthErrorMessage } = require('./upstream-log');
 const { handle400WithRetry } = require('./upstream-retry');
 const { setupTokenTracking } = require('./upstream-token');
-const { recordUpstreamResponse } = require('./guard-result-state');
+const {
+  recordLocalProxyResponse,
+  recordUpstreamResponse,
+} = require('./guard-result-state');
 
 /** Maximum number of times to retry a Copilot 400 "model not supported" response. */
 const MAX_MODEL_NOT_SUPPORTED_RETRIES = 2;
@@ -78,11 +81,6 @@ function createUpstreamResponseHandlers({
     modelNotSupportedRetryCount = 0, onModelNotSupportedRetry,
     onModelEndpointBlockedRetry,
   }) {
-    recordUpstreamResponse({
-      requestId,
-      provider,
-      statusCode: proxyRes.statusCode,
-    });
     let responseBytes = 0;
     const billingInfo = extractBillingHeaders(proxyRes.headers);
     const initiatorSent = requestHeaders['x-initiator'] || null;
@@ -137,13 +135,45 @@ function createUpstreamResponseHandlers({
           otel,
         });
         if (didRetry) return;
+        recordUpstreamResponse({
+          requestId,
+          provider,
+          statusCode: proxyRes.statusCode,
+        });
       });
       return;
     }
 
+    let terminalRecorded = false;
+    const recordUpstreamTerminal = () => {
+      if (terminalRecorded) return;
+      terminalRecorded = true;
+      recordUpstreamResponse({
+        requestId,
+        provider,
+        statusCode: proxyRes.statusCode,
+      });
+    };
+    const recordDownstreamClose = () => {
+      if (terminalRecorded) return;
+      terminalRecorded = true;
+      recordLocalProxyResponse({
+        eventType: 'downstream_closed',
+        requestId,
+        provider,
+        statusCode: 499,
+      });
+    };
+    if (res && typeof res.once === 'function') {
+      res.once('close', recordDownstreamClose);
+    }
     proxyRes.on('data', (chunk) => { responseBytes += chunk.length; });
     proxyRes.on('end', () => {
       logRequestCompletion(proxyRes.statusCode, responseBytes, initiatorSent, billingInfo, completionCtx);
+      recordUpstreamTerminal();
+      if (res && typeof res.removeListener === 'function') {
+        res.removeListener('close', recordDownstreamClose);
+      }
     });
 
     const resHeaders = { ...proxyRes.headers, 'x-request-id': requestId };

@@ -27,7 +27,7 @@ export function resolveDockerHostGateway(): string | undefined {
     const { stdout } = execa.sync(getAwfDockerExecutable(), [
       'network', 'inspect', 'bridge',
       '-f', '{{(index .IPAM.Config 0).Gateway}}',
-    ], { timeout: 5000, maxBuffer: 1024, env: getLocalDockerEnv() });
+    ], { timeout: 5000, maxBuffer: 1024, env: getLocalDockerEnv(), extendEnv: false });
     const ip = stdout.trim();
     if (ip && IPV4_REGEX.test(ip)) {
       logger.debug(`Resolved Docker host-gateway IP via bridge network: ${ip}`);

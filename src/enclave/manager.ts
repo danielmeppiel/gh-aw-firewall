@@ -238,6 +238,7 @@ function readRunId(paths: EnclavePaths): string | undefined {
 async function removeOrphanEnclaveContainers(runId: string): Promise<void> {
   const listed = await execa(getAwfDockerExecutable(), ['ps', '-aq', '--filter', `label=${ENCLAVE_RUN_LABEL}=${runId}`], {
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: false,
     timeout: 30_000,
   });
@@ -248,6 +249,7 @@ async function removeOrphanEnclaveContainers(runId: string): Promise<void> {
   if (ids.length === 0) return;
   const removed = await execa(getAwfDockerExecutable(), ['rm', '-f', ...ids], {
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: false,
     timeout: 60_000,
   });

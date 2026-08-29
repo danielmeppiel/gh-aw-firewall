@@ -21,6 +21,7 @@ const MAX_WEBSOCKET_HANDSHAKE_BYTES = 16 * 1024;
 
 function observeWebSocketHandshake(socket, onStatus) {
   let buffered = Buffer.alloc(0);
+  let observedBytes = 0;
   let done = false;
 
   function finish(statusCode) {
@@ -29,21 +30,35 @@ function observeWebSocketHandshake(socket, onStatus) {
     socket.removeListener('data', onData);
     socket.removeListener('close', onClose);
     socket.removeListener('error', onClose);
-    if (statusCode !== null) onStatus(statusCode);
+    onStatus(statusCode);
   }
 
   function onData(chunk) {
-    buffered = Buffer.concat([buffered, Buffer.from(chunk)]);
-    if (buffered.length > MAX_WEBSOCKET_HANDSHAKE_BYTES) {
+    const incoming = Buffer.from(chunk);
+    observedBytes += incoming.length;
+    buffered = Buffer.concat([buffered, incoming]);
+    if (observedBytes > MAX_WEBSOCKET_HANDSHAKE_BYTES) {
       finish(null);
       return;
     }
-    const headerEnd = buffered.indexOf('\r\n\r\n');
-    if (headerEnd === -1) return;
-    const statusLineEnd = buffered.indexOf('\r\n');
-    const statusLine = buffered.subarray(0, statusLineEnd).toString('ascii');
-    const match = statusLine.match(/^HTTP\/1\.[01] ([1-5][0-9]{2})(?: |$)/);
-    finish(match ? Number(match[1]) : null);
+    while (true) {
+      const headerEnd = buffered.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
+      const statusLineEnd = buffered.indexOf('\r\n');
+      const statusLine = buffered.subarray(0, statusLineEnd).toString('ascii');
+      const match = statusLine.match(/^HTTP\/1\.[01] ([1-5][0-9]{2})(?: |$)/);
+      if (!match) {
+        finish(null);
+        return;
+      }
+      const statusCode = Number(match[1]);
+      if (statusCode >= 100 && statusCode < 200 && statusCode !== 101) {
+        buffered = buffered.subarray(headerEnd + 4);
+        continue;
+      }
+      finish(statusCode);
+      return;
+    }
   }
 
   function onClose() {
@@ -202,7 +217,24 @@ function createWebSocketTunnel({
           onSocketsReady(socket, tlsSocket);
         }
 
+        let handshakeTerminal = false;
+        let transportFailureRecorded = false;
+        const recordTransportFailure = (eventType, statusCode) => {
+          if (transportFailureRecorded) return;
+          transportFailureRecorded = true;
+          recordLocalProxyResponse({
+            eventType,
+            requestId,
+            provider,
+            statusCode,
+          });
+        };
         observeWebSocketHandshake(tlsSocket, (statusCode) => {
+          handshakeTerminal = true;
+          if (statusCode === null) {
+            recordTransportFailure('websocket_handshake_invalid', 502);
+            return;
+          }
           recordUpstreamResponse({ requestId, provider, statusCode });
         });
         tlsSocket.pipe(socket);
@@ -220,15 +252,27 @@ function createWebSocketTunnel({
         });
 
         socket.once('close', () => {
+          if (!handshakeTerminal) {
+            recordTransportFailure('websocket_client_closed', 499);
+          }
           finalize(false);
           tlsSocket.destroy();
         });
         tlsSocket.once('close', () => {
+          if (!handshakeTerminal) {
+            recordTransportFailure('websocket_upstream_closed', 502);
+          }
           finalize(false);
           socket.destroy();
         });
-        socket.on('error', () => socket.destroy());
-        tlsSocket.on('error', () => tlsSocket.destroy());
+        socket.on('error', () => {
+          recordTransportFailure('websocket_client_error', 499);
+          socket.destroy();
+        });
+        tlsSocket.on('error', () => {
+          recordTransportFailure('websocket_upstream_error', 502);
+          tlsSocket.destroy();
+        });
       });
     });
 

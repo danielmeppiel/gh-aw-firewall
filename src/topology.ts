@@ -38,6 +38,7 @@ async function isDockerDaemonReachable(): Promise<boolean> {
         ['info', '--format', '{{.ServerVersion}}'],
         {
           env: getLocalDockerEnv(),
+          extendEnv: false,
           timeout: DAEMON_PING_TIMEOUT_MS,
           reject: false,
         },
@@ -118,6 +119,7 @@ export async function connectTopologyContainers(
       ['network', 'connect', networkName, name],
       {
         env: getLocalDockerEnv(),
+        extendEnv: false,
         reject: false,
       },
     );
@@ -128,6 +130,37 @@ export async function connectTopologyContainers(
       if (/already exists in network|is already attached|already connected/i.test(stderr)) {
         log.info(`Container "${name}" is already attached to "${networkName}".`);
         continue;
+      }
+
+      /** Disconnect externally-launched peers before Compose removes the network. */
+      export async function disconnectTopologyContainers(
+        networkName: string,
+        containerNames: string[],
+        log: TopologyLogger = logger,
+      ): Promise<void> {
+        for (const name of containerNames) {
+          const result = await execa(
+            getAwfDockerExecutable(),
+            ['network', 'disconnect', '-f', networkName, name],
+            {
+              env: getLocalDockerEnv(),
+              extendEnv: false,
+              extendEnv: false,
+              reject: false,
+            },
+          );
+          if (result.exitCode !== 0) {
+            const stderr = (result.stderr || '').trim();
+            if (/not connected|no such network|no such container/i.test(stderr)) {
+              continue;
+            }
+            throw new Error(
+              `Failed to disconnect container "${name}" from network "${networkName}": `
+              + (stderr || `docker network disconnect exited with code ${result.exitCode}`),
+            );
+          }
+          log.info(`Disconnected topology peer "${name}" from "${networkName}".`);
+        }
       }
       throw new Error(
         `Failed to connect container "${name}" to network "${networkName}": ` +
@@ -163,7 +196,7 @@ export async function getTopologyContainerIps(
           `{{(index .NetworkSettings.Networks "${networkName}").IPAddress}}`,
           name,
         ],
-        { env: getLocalDockerEnv(), reject: false },
+        { env: getLocalDockerEnv(), extendEnv: false, reject: false },
       );
       const ip = (result.stdout || '').trim();
       if (ip && IPV4_REGEX.test(ip)) {

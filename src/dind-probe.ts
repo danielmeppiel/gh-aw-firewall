@@ -123,6 +123,7 @@ async function checkDockerReachable(): Promise<boolean> {
       ['info', '--format', '{{.ID}}'],
       {
         env: getLocalDockerEnv(),
+        extendEnv: false,
         timeout: DOCKER_PING_TIMEOUT_MS,
         reject: false,
       },
@@ -150,6 +151,7 @@ async function runProbe(mountSource: string, sentinelName: string): Promise<Prob
       ['run', '--rm', '-v', volumeMount, PROBE_IMAGE, 'test', '-f', targetPath],
       {
         env: getLocalDockerEnv(),
+        extendEnv: false,
         timeout: PROBE_TIMEOUT_MS,
         reject: false,
       },

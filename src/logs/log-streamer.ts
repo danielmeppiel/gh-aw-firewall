@@ -112,6 +112,7 @@ async function streamFromContainer(
   const proc = execa(getAwfDockerExecutable(), args, {
     reject: false,
     env: getLocalDockerEnv(),
+    extendEnv: false,
   });
 
   await runWithSignalHandling(proc, formatter, parse, withPid);

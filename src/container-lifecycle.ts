@@ -65,6 +65,7 @@ async function runDockerComposeUp(workDir: string, composeArgs: string[]): Promi
     stdout: process.stderr,
     stderr: 'inherit',
     env: getLocalDockerEnv(),
+    extendEnv: false,
   });
 }
 
@@ -93,6 +94,7 @@ async function attemptContainerStartup(
       stdout: process.stderr,
       stderr: 'inherit',
       env: getLocalDockerEnv(),
+      extendEnv: false,
     });
     logger.info('squid-proxy started; attaching topology peers before full bring-up...');
     await onNetworkReady();
@@ -104,6 +106,7 @@ async function attemptContainerStartup(
       const listed = await execa(getAwfDockerExecutable(), ['compose', 'config', '--services'], {
         cwd: workDir,
         env: getLocalDockerEnv(),
+        extendEnv: false,
       });
       const services = listed.stdout
         .split('\n')
@@ -327,6 +330,7 @@ export async function startContainers(
     ], {
       reject: false,
       env: getLocalDockerEnv(),
+      extendEnv: false,
     });
   } catch {
     // Ignore errors if containers don't exist
@@ -378,7 +382,7 @@ async function isGvisorStartupCrash(containerName: string): Promise<boolean> {
     const { stdout } = await execa(
       getAwfDockerExecutable(),
       ['inspect', '--format', '{{.State.StartedAt}} {{.State.FinishedAt}}', containerName],
-      { reject: false, env: getLocalDockerEnv() }
+      { reject: false, env: getLocalDockerEnv(), extendEnv: false }
     );
     const parts = stdout.trim().split(' ');
     if (parts.length !== 2) return false;
@@ -408,6 +412,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         stdio: 'inherit',
         reject: false,
         env: getLocalDockerEnv(),
+        extendEnv: false,
       });
 
       let exitCode: number;
@@ -418,7 +423,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         if (remainingMs <= 0) {
           // No time left (budget exhausted by a previous attempt).
           logger.warn(`Agent command timed out after ${agentTimeoutMinutes} minutes, stopping container...`);
-          await execa(getAwfDockerExecutable(), ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv() });
+          await execa(getAwfDockerExecutable(), ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv(), extendEnv: false });
           await logsProcess;
           return 124;
         }
@@ -426,7 +431,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         logger.info(`Agent timeout: ${agentTimeoutMinutes} minutes`);
 
         // Race docker wait against the remaining budget.
-        const waitPromise = execa(getAwfDockerExecutable(), ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv() }).then(result => ({
+        const waitPromise = execa(getAwfDockerExecutable(), ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv(), extendEnv: false }).then(result => ({
           type: 'completed' as const,
           exitCodeStr: result.stdout,
         }));
@@ -441,7 +446,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         if (raceResult.type === 'timeout') {
           logger.warn(`Agent command timed out after ${agentTimeoutMinutes} minutes, stopping container...`);
           // Stop the container gracefully (10 second grace period before SIGKILL)
-          await execa(getAwfDockerExecutable(), ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv() });
+          await execa(getAwfDockerExecutable(), ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv(), extendEnv: false });
           exitCode = 124; // Standard timeout exit code (same as coreutils timeout)
         } else {
           // Clear the timeout timer so it doesn't keep the event loop alive
@@ -450,7 +455,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         }
       } else {
         // No timeout - wait indefinitely
-        const { stdout: exitCodeStr } = await execa(getAwfDockerExecutable(), ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv() });
+        const { stdout: exitCodeStr } = await execa(getAwfDockerExecutable(), ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv(), extendEnv: false });
         exitCode = parseDockerWaitExitCode(exitCodeStr);
       }
 
@@ -485,6 +490,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
           stdout: process.stderr,
           stderr: 'inherit',
           env: getLocalDockerEnv(),
+          extendEnv: false,
         });
         exitCode = await executeAgentAttempt(logsSince);
       }
@@ -535,6 +541,7 @@ export async function fastKillAgentContainer(stopTimeoutSeconds = 3): Promise<vo
       reject: false,
       timeout: (stopTimeoutSeconds + 5) * 1000, // hard deadline on the stop command itself
       env: getLocalDockerEnv(),
+      extendEnv: false,
     });
   } catch {
     // Best-effort — if docker CLI is unavailable or hangs, we still proceed

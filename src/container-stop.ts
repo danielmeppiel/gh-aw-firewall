@@ -15,6 +15,7 @@ export async function runComposeDown(
     stdout: process.stderr,
     stderr: 'inherit',
     env: getLocalDockerEnv(),
+    extendEnv: false,
     reject: options.reject ?? true,
   });
 }
@@ -41,7 +42,7 @@ async function fixSquidLogPermissionsBeforeShutdown(): Promise<void> {
     const result = await execa(
       getAwfDockerExecutable(),
       ['exec', '--user', 'root', SQUID_CONTAINER_NAME, 'chmod', '-R', 'a+rX', '/var/log/squid'],
-      { env: getLocalDockerEnv(), reject: false },
+      { env: getLocalDockerEnv(), extendEnv: false, reject: false },
     );
     if (result.exitCode !== 0) {
       logger.debug(

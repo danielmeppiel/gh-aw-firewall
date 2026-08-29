@@ -256,6 +256,38 @@ describe('proxyWebSocket', () => {
       }, 20));
     });
 
+    it('invalidates terminal state when the upstream closes before a handshake', () => {
+      jest.spyOn(http, 'request').mockReturnValue(connectReq);
+      jest.spyOn(tls, 'connect').mockReturnValue(tlsSocket);
+
+      setImmediate(() => {
+        connectReq.emit('connect', { statusCode: 200 }, tunnel);
+        setImmediate(() => {
+          tlsSocket.emit('secureConnect');
+          setImmediate(() => tlsSocket.emit('close'));
+        });
+      });
+
+      wsProxy(
+        makeUpgradeReq(),
+        socket,
+        Buffer.alloc(0),
+        'api.openai.com',
+        { 'Authorization': '******' },
+        'openai',
+      );
+
+      return new Promise(resolve => setTimeout(() => {
+        expect(wsServer.reflectEndpoints().guard_result.last_terminal_event)
+          .toEqual(expect.objectContaining({
+            kind: 'local_response',
+            type: 'websocket_handshake_invalid',
+            status_code: 502,
+          }));
+        resolve();
+      }, 20));
+    });
+
     it('strips client-supplied auth headers before forwarding', () => {
       jest.spyOn(http, 'request').mockReturnValue(connectReq);
       jest.spyOn(tls, 'connect').mockReturnValue(tlsSocket);

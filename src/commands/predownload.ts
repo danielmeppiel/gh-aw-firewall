@@ -89,6 +89,7 @@ export async function predownloadCommand(options: PredownloadOptions): Promise<v
       await execa(getAwfDockerExecutable(), ['pull', image], {
         stdio: 'inherit',
         env: getLocalDockerEnv(),
+        extendEnv: false,
       });
       logger.info(`Successfully pulled ${image}`);
     } catch (error) {

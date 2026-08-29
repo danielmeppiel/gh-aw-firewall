@@ -68,17 +68,42 @@ describe('websocket-tunnel', () => {
     expect(onStatus).toHaveBeenCalledWith(403);
   });
 
-  it('ignores malformed and oversized handshake headers', () => {
+  it('invalidates malformed and oversized handshake headers', () => {
     const malformed = makeSocket();
     const malformedStatus = jest.fn();
     observeWebSocketHandshake(malformed, malformedStatus);
     malformed.emit('data', Buffer.from('NOT HTTP\r\n\r\n'));
-    expect(malformedStatus).not.toHaveBeenCalled();
+    expect(malformedStatus).toHaveBeenCalledWith(null);
 
     const oversized = makeSocket();
     const oversizedStatus = jest.fn();
     observeWebSocketHandshake(oversized, oversizedStatus);
     oversized.emit('data', Buffer.alloc(17 * 1024, 0x61));
-    expect(oversizedStatus).not.toHaveBeenCalled();
+    expect(oversizedStatus).toHaveBeenCalledWith(null);
+  });
+
+  it('ignores informational responses until the final WebSocket status', () => {
+    const socket = makeSocket();
+    const onStatus = jest.fn();
+    observeWebSocketHandshake(socket, onStatus);
+
+    socket.emit('data', Buffer.from(
+      'HTTP/1.1 103 Early Hints\r\nLink: </model>\r\n\r\n',
+    ));
+    expect(onStatus).not.toHaveBeenCalled();
+    socket.emit('data', Buffer.from(
+      'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n',
+    ));
+
+    expect(onStatus).toHaveBeenCalledTimes(1);
+    expect(onStatus).toHaveBeenCalledWith(403);
+  });
+
+  it('invalidates a handshake that closes before a final status', () => {
+    const socket = makeSocket();
+    const onStatus = jest.fn();
+    observeWebSocketHandshake(socket, onStatus);
+    socket.emit('close');
+    expect(onStatus).toHaveBeenCalledWith(null);
   });
 });

@@ -52,7 +52,7 @@ async function preStageDindDirs(workDir: string, stagingImage: string): Promise<
       '-c',
       `set -eu; mkdir -p ${stageDirs}; chmod 0777 /awf-work ${stageDirs}`,
     ],
-    { env: getLocalDockerEnv() },
+    { env: getLocalDockerEnv(), extendEnv: false },
   );
 }
 
@@ -96,6 +96,7 @@ async function stageEngineBinary(
     ],
     {
       env: getLocalDockerEnv(),
+      extendEnv: false,
       input: binaryBytes,
     },
   );

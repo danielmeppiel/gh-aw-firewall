@@ -43,6 +43,7 @@ class MemorySink implements GuardResultSink {
 function config(overrides: Partial<WrapperConfig> = {}): WrapperConfig {
   return {
     allowedDomains: [],
+    workDir: '/tmp/awf-test',
     enableApiProxy: true,
     maxAiCredits: 1,
     ...overrides,
@@ -471,6 +472,21 @@ describe('GuardResultReporter', () => {
     }));
   });
 
+  it('marks intentionally preserved containers as skipped rather than cleaned up', async () => {
+    const sink = new MemorySink();
+    const instance = reporter(
+      sink,
+      reflectJson({ total: 0.25 }),
+      { keepContainers: true },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.verifyAfterCleanup();
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0].cleanup).toEqual({ status: 'skipped' });
+  });
+
   it('treats run and attempt IDs as telemetry rather than authorization', async () => {
     const terminalGuard = localCreditEvent();
     const sink = new MemorySink();
@@ -632,6 +648,17 @@ describe('anonymous guard-result FD validation', () => {
       }
     });
 
+    it('rejects alternate mounts that alias the protected AWF work directory', () => {
+      expect(() => assertGuardResultTrustBoundary(config({
+        workDir: '/tmp/awf-test',
+        volumeMounts: ['/tmp:/leak:ro'],
+      }), {})).toThrow('aliases the protected AWF work directory');
+      expect(() => assertGuardResultTrustBoundary(config({
+        workDir: '/tmp/awf-test',
+        sessionStateDir: '/tmp',
+      }), {})).toThrow('aliases the protected AWF work directory');
+    });
+
     it('allows ordinary mounted output paths because they cannot address the pipe', () => {
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: [
@@ -692,20 +719,16 @@ describe('anonymous guard-result FD validation', () => {
         }), {})).toThrow(name);
       }
       expect(() => assertGuardResultTrustBoundary(config({
+        additionalEnv: { COMPOSE_FILE: '/workspace/attacker.yml' },
+      }), {})).toThrow('COMPOSE_FILE');
+      expect(() => assertGuardResultTrustBoundary(config({
         enableHostAccess: true,
         allowHostServicePorts: '443,2375',
-      }), {})).toThrow('exposes a Docker API port');
+      }), {})).toThrow('host access cannot be proven');
       expect(() => assertGuardResultTrustBoundary(config({
         enableHostAccess: true,
         allowHostPorts: '2000-3000',
-      }), {})).toThrow('exposes a Docker API port');
-    });
-
-    it('allows host access that does not expose a Docker API endpoint', () => {
-      expect(() => assertGuardResultTrustBoundary(config({
-        enableHostAccess: true,
-        allowHostServicePorts: '443',
-      }), {})).not.toThrow();
+      }), {})).toThrow('host access cannot be proven');
     });
   });
 
@@ -845,14 +868,37 @@ describe('anonymous guard-result FD validation', () => {
     });
 
     it('builds a minimal Docker child environment with no routing overrides', () => {
-      expect(buildTrustedDockerEnvironment(
-        '/usr/bin/docker',
-        'unix:///run/docker.sock',
-      )).toEqual({
-        HOME: expect.any(String),
-        PATH: expect.stringMatching(/^\/usr\/bin:/),
-        DOCKER_HOST: 'unix:///run/docker.sock',
-      });
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-docker-home-'));
+      try {
+        expect(buildTrustedDockerEnvironment(
+          '/usr/bin/docker',
+          'unix:///run/docker.sock',
+          directory,
+        )).toEqual({
+          HOME: path.join(directory, 'guard-result-docker-home'),
+          PATH: expect.stringMatching(/^\/usr\/bin:/),
+          DOCKER_HOST: 'unix:///run/docker.sock',
+        });
+        expect(
+          fs.statSync(path.join(directory, 'guard-result-docker-home')).mode & 0o077,
+        ).toBe(0);
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects a precreated Docker-home symlink', () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awf-docker-home-'));
+      fs.symlinkSync('/tmp', path.join(directory, 'guard-result-docker-home'));
+      try {
+        expect(() => buildTrustedDockerEnvironment(
+          '/usr/bin/docker',
+          'unix:///run/docker.sock',
+          directory,
+        )).toThrow('protected Docker home is not a private directory');
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
     });
   });
 

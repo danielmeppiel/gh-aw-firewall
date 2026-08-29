@@ -84,5 +84,5 @@ jobs:
       - name: Post-test cleanup
         if: always()
         run: |
-          ./scripts/ci/cleanup.sh || true
           docker rm -f awf-guard-result-upstream 2>/dev/null || true
+          ./scripts/ci/cleanup.sh || true

@@ -7,6 +7,7 @@ import {
   TOPOLOGY_NETWORK_NAME,
   assertTopologySupported,
   connectTopologyContainers,
+  disconnectTopologyContainers,
   getTopologyContainerIps,
   patchComposeWithTopologyHosts,
 } from './topology';
@@ -152,6 +153,30 @@ describe('topology', () => {
       await expect(
         connectTopologyContainers(TOPOLOGY_NETWORK_NAME, ['ghost']),
       ).rejects.toThrow(/exited with code 1/);
+    });
+  });
+
+  describe('disconnectTopologyContainers', () => {
+    it('disconnects every external peer with the frozen Docker controls', async () => {
+      mockedExeca.mockResolvedValue({ exitCode: 0, stderr: '' } as any);
+
+      await disconnectTopologyContainers(
+        TOPOLOGY_NETWORK_NAME,
+        ['guard-upstream', 'mcp-gateway'],
+      );
+
+      expect(mockedExeca).toHaveBeenNthCalledWith(
+        1,
+        'docker',
+        ['network', 'disconnect', '-f', TOPOLOGY_NETWORK_NAME, 'guard-upstream'],
+        expect.objectContaining({ extendEnv: false }),
+      );
+      expect(mockedExeca).toHaveBeenNthCalledWith(
+        2,
+        'docker',
+        ['network', 'disconnect', '-f', TOPOLOGY_NETWORK_NAME, 'mcp-gateway'],
+        expect.objectContaining({ extendEnv: false }),
+      );
     });
   });
 
