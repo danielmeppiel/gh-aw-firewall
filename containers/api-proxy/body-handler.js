@@ -103,6 +103,7 @@ function createBodyHandler({ handleRequestError, otel }) {
           requestId,
           provider,
           statusCode: 499,
+          requestToken: req.awfGuardResultRequestToken,
         });
         otel.endSpan(span, 0);
         settle(null);
@@ -135,6 +136,7 @@ function createBodyHandler({ handleRequestError, otel }) {
             requestId,
             provider,
             statusCode: 413,
+            requestToken: req.awfGuardResultRequestToken,
           });
           otel.endSpan(span, 413);
           if (!res.headersSent) res.writeHead(413, { 'Content-Type': 'application/json' });

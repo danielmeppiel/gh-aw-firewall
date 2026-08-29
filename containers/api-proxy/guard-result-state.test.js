@@ -2,6 +2,7 @@
 
 const {
   GUARD_RESULT_SCHEMA_VERSION,
+  beginProxyRequest,
   recordLocalGuardRejection,
   recordLocalProxyResponse,
   recordUpstreamResponse,
@@ -69,10 +70,12 @@ describe('guard result state', () => {
       'last_terminal_event',
       'local_guard_rejections',
       'proxy',
+      'requests',
       'schema_version',
       'snapshot_at',
       'upstream_http_403',
     ]);
+    expect(snapshot.requests).toEqual({ generation: 0, active: 0 });
     expect(Object.keys(snapshot.last_terminal_event).sort()).toEqual([
       'event_id',
       'hard_cap',
@@ -178,5 +181,21 @@ describe('guard result state', () => {
     }));
     expect(snapshot.local_guard_rejections.last_ai_credits_limit_exceeded)
       .toEqual(expect.objectContaining({ request_id: 'credit-guard' }));
+  });
+
+  it('tracks request generations until their terminal event', () => {
+    const requestToken = beginProxyRequest();
+    expect(getGuardResultReflectState().requests)
+      .toEqual({ generation: 1, active: 1 });
+
+    recordLocalProxyResponse({
+      eventType: 'request_error',
+      requestId: 'failed-request',
+      requestToken,
+      provider: 'openai',
+      statusCode: 502,
+    });
+    expect(getGuardResultReflectState().requests)
+      .toEqual({ generation: 1, active: 0 });
   });
 });

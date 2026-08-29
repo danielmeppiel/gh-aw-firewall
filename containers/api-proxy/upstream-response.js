@@ -139,6 +139,7 @@ function createUpstreamResponseHandlers({
           requestId,
           provider,
           statusCode: proxyRes.statusCode,
+          requestToken: req.awfGuardResultRequestToken,
         });
       });
       return;
@@ -152,6 +153,7 @@ function createUpstreamResponseHandlers({
         requestId,
         provider,
         statusCode: proxyRes.statusCode,
+        requestToken: req.awfGuardResultRequestToken,
       });
     };
     proxyRes.on('data', (chunk) => { responseBytes += chunk.length; });
@@ -163,6 +165,8 @@ function createUpstreamResponseHandlers({
           requestId,
           provider,
           statusCode: 202,
+          requestToken: req.awfGuardResultRequestToken,
+          completeRequest: false,
         });
       }
     });

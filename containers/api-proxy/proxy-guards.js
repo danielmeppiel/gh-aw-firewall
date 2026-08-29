@@ -132,6 +132,7 @@ function sendGuardBlockedResponse(block, {
     provider,
     statusCode,
     guardLogFields,
+    requestToken: req.awfGuardResultRequestToken,
   });
   otel.endSpan(span, statusCode);
   res.writeHead(statusCode, { 'Content-Type': 'application/json', 'X-Request-ID': requestId });

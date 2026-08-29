@@ -104,6 +104,8 @@ interface ReflectOptions {
   total?: number;
   configuredMax?: number | null;
   effectiveMax?: number;
+  requestGeneration?: number;
+  activeRequests?: number;
   terminal?: ReturnType<typeof localCreditEvent>
     | ReturnType<typeof localResponseEvent>
     | ReturnType<typeof upstreamEvent>
@@ -150,6 +152,11 @@ function reflectJson(options: ReflectOptions = {}): string {
         instance_id: PROXY_ID,
         started_at: '2026-08-28T11:00:00.000Z',
         version: '0.23.1-test',
+      },
+      requests: {
+        generation: options.requestGeneration
+          ?? (options.terminal ? 1 : 0),
+        active: options.activeRequests ?? 0,
       },
       snapshot_at: options.snapshotAt ?? NOW.toISOString(),
       last_terminal_event: options.terminal ?? null,
@@ -424,6 +431,43 @@ describe('GuardResultReporter', () => {
     }));
   });
 
+  it('waits for proxy request quiescence before accepting terminal evidence', async () => {
+    const sink = new MemorySink();
+    const terminalGuard = localCreditEvent();
+    const readProxyReflect = jest.fn()
+      .mockResolvedValueOnce(reflectJson({
+        terminal: terminalGuard,
+        localEvent: terminalGuard,
+        requestGeneration: 2,
+        activeRequests: 1,
+      }))
+      .mockResolvedValueOnce(reflectJson({
+        terminal: terminalGuard,
+        localEvent: terminalGuard,
+        requestGeneration: 2,
+        activeRequests: 0,
+      }));
+    const instance = new GuardResultReporter(
+      config(),
+      sink,
+      {},
+      {
+        now: () => NOW,
+        resolveDockerExecutable: () => '/usr/bin/docker',
+        resolveDockerHost: () => 'unix:///run/docker.sock',
+        createControlDirectory: () => '/secure/guard-control',
+        readProxyReflect,
+        verifyContainersRemoved: async () => true,
+      },
+    );
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 1);
+    await instance.emitAfterCleanup();
+
+    expect(readProxyReflect).toHaveBeenCalledTimes(2);
+    expect(sink.records[0].classification).toBe('local_guard_rejection');
+  });
+
   it('retains authentic evidence while marking cleanup failure', async () => {
     const sink = new MemorySink();
     const terminalGuard = localCreditEvent();
@@ -663,6 +707,18 @@ describe('anonymous guard-result FD validation', () => {
         workDir: '/tmp/awf-test',
         sessionStateDir: '/tmp',
       }), {})).toThrow('aliases the protected AWF work directory');
+
+      const workDir = fs.mkdtempSync('/tmp/awf-protected-');
+      const composeFile = path.join(workDir, 'docker-compose.yml');
+      fs.writeFileSync(composeFile, 'secret');
+      try {
+        expect(() => assertGuardResultTrustBoundary(config({
+          workDir,
+          volumeMounts: [`${composeFile}:/leak:ro`],
+        }), {})).toThrow('aliases the protected AWF work directory');
+      } finally {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      }
     });
 
     it('allows ordinary mounted output paths because they cannot address the pipe', () => {
@@ -952,6 +1008,13 @@ describe('anonymous guard-result FD validation', () => {
         );
         expect(controlDirectory.startsWith(`${runnerTemp}${path.sep}`)).toBe(true);
         expect(fs.statSync(controlDirectory).mode & 0o077).toBe(0);
+        expect(() => createGuardResultControlDirectory(
+          config(),
+          {
+            RUNNER_TEMP: runnerTemp,
+            GITHUB_WORKSPACE: process.cwd(),
+          },
+        )).toThrow('another guarded invocation or stale lock');
         fs.rmSync(controlDirectory, { recursive: true, force: true });
       } finally {
         fs.rmSync(runnerTemp, { recursive: true, force: true });

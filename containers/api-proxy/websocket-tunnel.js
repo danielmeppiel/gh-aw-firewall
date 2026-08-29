@@ -78,6 +78,7 @@ function createProxyErrorResponder({
   socket,
   provider,
   requestId,
+  requestToken,
   startTime,
   recordLocalProxyResponse,
   onAbort,
@@ -104,14 +105,17 @@ function createProxyErrorResponder({
   }
 
   function abort(reason, ...extra) {
-    if (typeof onAbort === 'function') onAbort();
+    const shouldRecord = typeof onAbort !== 'function' || onAbort() !== false;
     finalize(true, reason);
-    recordLocalProxyResponse({
-      eventType: 'websocket_tunnel_error',
-      requestId,
-      provider,
-      statusCode: 502,
-    });
+    if (shouldRecord) {
+      recordLocalProxyResponse({
+        eventType: 'websocket_tunnel_error',
+        requestId,
+        provider,
+        statusCode: 502,
+        requestToken,
+      });
+    }
     if (!socket.destroyed && socket.writable) {
       socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
     }
@@ -133,6 +137,7 @@ function createWebSocketTunnel({
   trackWebSocketTokenUsage,
   recordLocalProxyResponse,
   recordUpstreamResponse,
+  completeProxyRequest,
 }) {
   return function openWebSocketTunnel({
     req,
@@ -142,6 +147,7 @@ function createWebSocketTunnel({
     injectHeaders,
     provider,
     requestId,
+    requestToken,
     startTime,
     upstreamPath,
     requestModel,
@@ -157,6 +163,7 @@ function createWebSocketTunnel({
         requestId,
         provider,
         statusCode,
+        requestToken,
       });
     };
     const { finalize, abort } = createProxyErrorResponder({
@@ -167,10 +174,13 @@ function createWebSocketTunnel({
       socket,
       provider,
       requestId,
+      requestToken,
       startTime,
       recordLocalProxyResponse,
       onAbort: () => {
+        if (preSecureTerminal) return false;
         preSecureTerminal = true;
+        return true;
       },
     });
 
@@ -265,6 +275,7 @@ function createWebSocketTunnel({
             requestId,
             provider,
             statusCode,
+            requestToken,
           });
         };
         observeWebSocketHandshake(tlsSocket, (statusCode) => {
@@ -273,7 +284,13 @@ function createWebSocketTunnel({
             recordTransportFailure('websocket_handshake_invalid', 502);
             return;
           }
-          recordUpstreamResponse({ requestId, provider, statusCode });
+          recordUpstreamResponse({
+            requestId,
+            provider,
+            statusCode,
+            requestToken,
+            completeRequest: statusCode !== 101,
+          });
         });
         tlsSocket.pipe(socket);
         socket.pipe(tlsSocket);
@@ -294,6 +311,7 @@ function createWebSocketTunnel({
             recordTransportFailure('websocket_client_closed', 499);
           }
           finalize(false);
+          if (handshakeTerminal) completeProxyRequest(requestToken);
           tlsSocket.destroy();
         });
         tlsSocket.once('close', () => {
@@ -301,6 +319,7 @@ function createWebSocketTunnel({
             recordTransportFailure('websocket_upstream_closed', 502);
           }
           finalize(false);
+          if (handshakeTerminal) completeProxyRequest(requestToken);
           socket.destroy();
         });
         socket.on('error', () => {

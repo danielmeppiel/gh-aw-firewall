@@ -13,6 +13,11 @@ import {
 import { getLocalDockerEnv } from './docker-host';
 import { readEnvFile } from './github-env';
 import { getRealUserHome } from './host-identity';
+import {
+  HOME_TOOL_PATHS,
+  etcAllowlist,
+  systemDirectories,
+} from './config/mount-policy';
 import type { WrapperConfig } from './types';
 import { GUARDED_PIPE_BUF_BYTES } from './guard-result-pipe-write';
 import { INTERNAL_GUARD_RESULT_WRITER_ARG } from './guard-result-writer';
@@ -25,6 +30,8 @@ const REFLECT_MAX_BYTES = 1024 * 1024;
 const REFLECT_TIMEOUT_MS = 5000;
 const MAX_SNAPSHOT_AGE_MS = 30_000;
 const MAX_CLOCK_SKEW_MS = 5000;
+const PROXY_QUIESCENCE_ATTEMPTS = 40;
+const PROXY_QUIESCENCE_INTERVAL_MS = 50;
 const HARD_CAP_AI_CREDITS = 10_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_.:/+-]+$/;
@@ -44,6 +51,7 @@ export type GuardResultFailureReason =
   | 'missing_proxy_state'
   | 'malformed_proxy_reflect'
   | 'stale_proxy_reflect'
+  | 'proxy_requests_in_flight'
   | 'workflow_failure'
   | 'other_local_guard'
   | 'local_proxy_response'
@@ -124,6 +132,12 @@ interface CaptureFailure {
 }
 
 type CaptureResult = CaptureSuccess | CaptureFailure;
+
+interface TrustedDockerControls {
+  executable: string;
+  host: string;
+  controlDirectory: string;
+}
 
 export interface GuardResultRecord {
   schema_version: 1;
@@ -370,20 +384,18 @@ function buildAgentVisibleRoots(
   dependencies: DockerPathDependencies,
 ): string[] {
   const roots = [
-    '/usr',
-    '/bin',
-    '/sbin',
-    '/lib',
-    '/lib64',
-    '/opt',
-    '/sys',
-    '/dev',
+    ...systemDirectories(false),
+    ...systemDirectories(true),
+    ...etcAllowlist(),
     '/tmp',
     config.workDir,
     config.sessionStateDir,
     config.runnerToolCachePath,
+    config.chrootBinariesSourcePath,
     environment.GITHUB_WORKSPACE || dependencies.cwd(),
     dependencies.getRealUserHome(),
+    ...HOME_TOOL_PATHS.map((toolPath) =>
+      path.join(dependencies.getRealUserHome(), toolPath)),
     ...(config.volumeMounts ?? []).map((mount) => mount.split(':', 1)[0]),
   ].filter((entry): entry is string => Boolean(entry));
   return roots.map((root) => canonicalizeForComparison(root, dependencies));
@@ -472,10 +484,17 @@ export function createGuardResultControlDirectory(
     environment.RUNNER_TEMP,
     environment.XDG_RUNTIME_DIR,
   ].filter((value): value is string => Boolean(value));
+  const effectiveHome = getRealUserHome();
   const visibleRoots = [
+    ...systemDirectories(false),
+    ...systemDirectories(true),
+    ...etcAllowlist(),
     '/tmp',
     environment.GITHUB_WORKSPACE || process.cwd(),
     config.sessionStateDir,
+    config.runnerToolCachePath,
+    config.chrootBinariesSourcePath,
+    ...HOME_TOOL_PATHS.map((toolPath) => path.join(effectiveHome, toolPath)),
     ...(config.volumeMounts ?? []).map((mount) => mount.split(':', 1)[0]),
   ].filter((value): value is string => Boolean(value))
     .map((value) => canonicalizeForComparison(value, defaultDockerPathDependencies));
@@ -492,10 +511,14 @@ export function createGuardResultControlDirectory(
       isPathAncestorOrSame(visibleRoot, canonicalRoot))) {
       continue;
     }
-    const directory = fs.mkdtempSync(
-      path.join(canonicalRoot, 'awf-guard-control-'),
-    );
-    fs.chmodSync(directory, 0o700);
+    const directory = path.join(canonicalRoot, 'awf-guard-control-v1');
+    try {
+      fs.mkdirSync(directory, { mode: 0o700 });
+    } catch {
+      throw new Error(
+        `Invalid AWF guard-result configuration: another guarded invocation or stale lock exists at ${directory}`,
+      );
+    }
     const canonicalDirectory = fs.realpathSync(directory);
     if (!isPathAncestorOrSame(canonicalRoot, canonicalDirectory)
       || visibleRoots.some((visibleRoot) =>
@@ -570,6 +593,11 @@ export function assertGuardResultTrustBoundary(
     || config.containerRuntime === 'cloud-hypervisor') {
     throw new Error(
       'Invalid AWF guard-result configuration: external agent runtimes are not supported by the host guard-result trust boundary',
+    );
+  }
+  if (config.dockerHostPathPrefix || config.runnerTopology === 'arc-dind') {
+    throw new Error(
+      'Invalid AWF guard-result configuration: split-filesystem Docker topology is not supported by this trust boundary',
     );
   }
 
@@ -702,7 +730,10 @@ export function assertGuardResultTrustBoundary(
       source,
       defaultDockerPathDependencies,
     );
-    if (isPathAncestorOrSame(canonicalSource, canonicalWorkDir)) {
+    const aliasesWorkDir = label === 'custom mount'
+      ? pathsOverlap(canonicalSource, canonicalWorkDir)
+      : isPathAncestorOrSame(canonicalSource, canonicalWorkDir);
+    if (aliasesWorkDir) {
       throw new Error(
         `Invalid AWF guard-result configuration: ${label} source ${source} aliases the protected AWF work directory`,
       );
@@ -928,6 +959,49 @@ async function verifyAwfContainersRemoved(
   );
 }
 
+async function removeStaleAgentContainers(
+  dockerExecutable: string,
+  dockerEnvironment: NodeJS.ProcessEnv,
+): Promise<void> {
+  for (const containerName of [
+    AGENT_CONTAINER_NAME,
+    IPTABLES_INIT_CONTAINER_NAME,
+  ]) {
+    const listed = await execa(
+      dockerExecutable,
+      ['ps', '-aq', '--filter', `name=^/${containerName}$`],
+      {
+        env: dockerEnvironment,
+        extendEnv: false,
+        reject: false,
+        timeout: REFLECT_TIMEOUT_MS,
+      },
+    );
+    if (listed.exitCode !== 0) {
+      throw new Error('Unable to verify stale guarded agent containers');
+    }
+    const ids = listed.stdout.split('\n').map((id) => id.trim()).filter(Boolean);
+    if (!ids.every((id) => /^[0-9a-f]{12,64}$/i.test(id))) {
+      throw new Error('Docker returned malformed stale container identifiers');
+    }
+    if (ids.length > 0) {
+      const removed = await execa(
+        dockerExecutable,
+        ['rm', '-f', ...ids],
+        {
+          env: dockerEnvironment,
+          extendEnv: false,
+          reject: false,
+          timeout: REFLECT_TIMEOUT_MS,
+        },
+      );
+      if (removed.exitCode !== 0) {
+        throw new Error(`Unable to remove stale guarded container ${containerName}`);
+      }
+    }
+  }
+}
+
 const defaultReporterDependencies: ReporterDependencies = {
   now: () => new Date(),
   resolveDockerExecutable: resolveTrustedDockerExecutable,
@@ -1077,15 +1151,22 @@ function parseCapture(
     || !UUID_PATTERN.test(guard.proxy.instance_id)
     || !safeString(guard.proxy.version, 128)
     || !isObject(guard.local_guard_rejections)
+    || !isObject(guard.requests)
     || !isObject(guard.local_guard_rejections.by_type)
     || !isObject(guard.upstream_http_403)
     || !nonNegativeInteger(guard.local_guard_rejections.count)
+    || !nonNegativeInteger(guard.requests.generation)
+    || !nonNegativeInteger(guard.requests.active)
+    || guard.requests.active > guard.requests.generation
     || !nonNegativeInteger(guard.upstream_http_403.count)
     || !finiteNumber(credits.total, 0)
     || !(credits.configured_max === null || finiteNumber(credits.configured_max, Number.MIN_VALUE))
     || !finiteNumber(credits.effective_max, Number.MIN_VALUE)
     || credits.hard_cap !== HARD_CAP_AI_CREDITS) {
     return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
+  if (guard.requests.active > 0) {
+    return { ok: false, reason: 'proxy_requests_in_flight' };
   }
 
   if (guard.invocation.id !== invocationId
@@ -1249,12 +1330,14 @@ export class GuardResultReporter {
   private cleanupStatus: CleanupStatus;
   private workflowFailure: GuardResultFailureReason | null = null;
   private emitted = false;
+  private exitCleanupHandler: (() => void) | undefined;
 
   constructor(
     config: WrapperConfig,
     sink: GuardResultSink,
     environment: NodeJS.ProcessEnv = process.env,
     dependencies: ReporterDependencies = defaultReporterDependencies,
+    trustedControls?: TrustedDockerControls,
   ) {
     this.invocationId = sink.invocationId;
     this.invocation = {
@@ -1269,14 +1352,52 @@ export class GuardResultReporter {
     this.sink = sink;
     this.dependencies = dependencies;
     this.trustedDockerExecutable = this.apiProxyEnabled
-      ? dependencies.resolveDockerExecutable(config, environment)
+      ? trustedControls?.executable
+        ?? dependencies.resolveDockerExecutable(config, environment)
       : null;
     this.trustedDockerHost = this.apiProxyEnabled
-      ? dependencies.resolveDockerHost(config, environment)
+      ? trustedControls?.host
+        ?? dependencies.resolveDockerHost(config, environment)
       : null;
     this.trustedControlDirectory = this.apiProxyEnabled
-      ? dependencies.createControlDirectory(config, environment)
+      ? trustedControls?.controlDirectory
+        ?? dependencies.createControlDirectory(config, environment)
       : null;
+    if (trustedControls && this.trustedControlDirectory) {
+      this.exitCleanupHandler = () => {
+        fs.rmSync(this.trustedControlDirectory!, { recursive: true, force: true });
+      };
+      process.once('exit', this.exitCleanupHandler);
+    }
+  }
+
+  export async function createGuardResultReporter(
+    config: WrapperConfig,
+    sink: GuardResultSink,
+    environment: NodeJS.ProcessEnv = process.env,
+  ): Promise<GuardResultReporter> {
+    if (!config.enableApiProxy) {
+      return new GuardResultReporter(config, sink, environment);
+    }
+    const executable = resolveTrustedDockerExecutable(config, environment);
+    const host = resolveTrustedDockerHost(config, environment);
+    const controlDirectory = createGuardResultControlDirectory(config, environment);
+    try {
+      await removeStaleAgentContainers(
+        executable,
+        buildTrustedDockerEnvironment(executable, host, controlDirectory),
+      );
+      return new GuardResultReporter(
+        config,
+        sink,
+        environment,
+        defaultReporterDependencies,
+        { executable, host, controlDirectory },
+      );
+    } catch (error) {
+      fs.rmSync(controlDirectory, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   async captureBeforeCleanup(
@@ -1292,16 +1413,27 @@ export class GuardResultReporter {
       this.capture = { ok: false, reason: 'api_proxy_disabled' };
     } else {
       try {
-        const raw = await this.dependencies.readProxyReflect(
-          workDir,
-          this.trustedDockerExecutable!,
-        );
-        this.capture = parseCapture(
-          raw,
-          this.invocationId,
-          this.expectedConfiguredMax,
-          this.dependencies.now(),
-        );
+        for (let attempt = 0; attempt < PROXY_QUIESCENCE_ATTEMPTS; attempt++) {
+          const raw = await this.dependencies.readProxyReflect(
+            workDir,
+            this.trustedDockerExecutable!,
+          );
+          this.capture = parseCapture(
+            raw,
+            this.invocationId,
+            this.expectedConfiguredMax,
+            this.dependencies.now(),
+          );
+          if (this.capture.ok
+            || this.capture.reason !== 'proxy_requests_in_flight'
+            || attempt === PROXY_QUIESCENCE_ATTEMPTS - 1) {
+            break;
+          }
+          await new Promise(resolve => setTimeout(
+            resolve,
+            PROXY_QUIESCENCE_INTERVAL_MS,
+          ));
+        }
       } catch {
         this.capture = {
           ok: false,
@@ -1357,9 +1489,7 @@ export class GuardResultReporter {
   async closeWithoutResult(): Promise<void> {
     if (this.emitted) return;
     this.emitted = true;
-    if (this.trustedControlDirectory) {
-      fs.rmSync(this.trustedControlDirectory, { recursive: true, force: true });
-    }
+    this.releaseControlDirectory();
     await this.sink.closeWithoutResult();
   }
 
@@ -1451,9 +1581,17 @@ export class GuardResultReporter {
   private async emit(): Promise<void> {
     if (this.emitted) return;
     this.emitted = true;
+    this.releaseControlDirectory();
+    await this.sink.emit(this.buildRecord());
+  }
+
+  private releaseControlDirectory(): void {
+    if (this.exitCleanupHandler) {
+      process.removeListener('exit', this.exitCleanupHandler);
+      this.exitCleanupHandler = undefined;
+    }
     if (this.trustedControlDirectory) {
       fs.rmSync(this.trustedControlDirectory, { recursive: true, force: true });
     }
-    await this.sink.emit(this.buildRecord());
   }
 }

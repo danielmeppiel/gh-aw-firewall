@@ -431,18 +431,22 @@ describe('proxyRequest max-ai-credits guard', () => {
     proxyRequest(guardedReq, guardedRes, 'api.openai.com', { Authorization: '******' }, 'openai');
     guardedReq.emit('end');
     await flushPromises();
-    expect(getGuardResultReflectState().last_terminal_event)
+    const guardedState = getGuardResultReflectState();
+    expect(guardedState.last_terminal_event)
       .toEqual(expect.objectContaining({
         kind: 'local_guard',
         type: 'ai_credits_limit_exceeded',
       }));
+    expect(guardedState.requests.active).toBe(1);
 
     slowUpstream.emit('end');
-    expect(getGuardResultReflectState().last_terminal_event)
+    const completedState = getGuardResultReflectState();
+    expect(completedState.last_terminal_event)
       .toEqual(expect.objectContaining({
         kind: 'upstream_response',
         status_code: 200,
       }));
+    expect(completedState.requests.active).toBe(0);
   });
 });
 

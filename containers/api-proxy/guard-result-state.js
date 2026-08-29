@@ -9,6 +9,8 @@ const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_.:/-]+$/;
 
 function createState() {
   return {
+    requestGeneration: 0,
+    activeRequestTokens: new Set(),
     terminalSequence: 0,
     lastTerminalEvent: null,
     localGuardCount: 0,
@@ -21,6 +23,19 @@ function createState() {
 }
 
 let state = createState();
+
+function beginProxyRequest() {
+  const token = crypto.randomUUID();
+  state.requestGeneration += 1;
+  state.activeRequestTokens.add(token);
+  return token;
+}
+
+function completeProxyRequest(requestToken) {
+  if (typeof requestToken === 'string') {
+    state.activeRequestTokens.delete(requestToken);
+  }
+}
 
 function safeToken(value, maxLength) {
   if (typeof value !== 'string' || value.length === 0 || value.length > maxLength) {
@@ -51,6 +66,7 @@ function recordLocalGuardRejection({
   provider,
   statusCode,
   guardLogFields = {},
+  requestToken,
 }) {
   const type = safeToken(guardType, 80);
   const safeProvider = safeToken(provider, 40);
@@ -89,13 +105,20 @@ function recordLocalGuardRejection({
   state.localGuardByType[type] = (state.localGuardByType[type] || 0) + 1;
   state.lastLocalGuard = event;
   state.lastTerminalEvent = event;
+  completeProxyRequest(requestToken);
 }
 
 /**
  * Record an upstream response observed by the proxy. The terminal sequence binds
  * classification to the last completed decision rather than unrelated prior errors.
  */
-function recordUpstreamResponse({ requestId, provider, statusCode }) {
+function recordUpstreamResponse({
+  requestId,
+  provider,
+  statusCode,
+  requestToken,
+  completeRequest = true,
+}) {
   const safeProvider = safeToken(provider, 40);
   if (!safeProvider || !Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
     return;
@@ -114,6 +137,7 @@ function recordUpstreamResponse({ requestId, provider, statusCode }) {
     state.upstreamHttp403Count += 1;
     state.lastUpstreamHttp403 = event;
   }
+  if (completeRequest) completeProxyRequest(requestToken);
 }
 
 /**
@@ -122,7 +146,14 @@ function recordUpstreamResponse({ requestId, provider, statusCode }) {
  * event from remaining terminal after a later rate limit, validation failure,
  * or transport abort.
  */
-function recordLocalProxyResponse({ eventType, requestId, provider, statusCode }) {
+function recordLocalProxyResponse({
+  eventType,
+  requestId,
+  provider,
+  statusCode,
+  requestToken,
+  completeRequest = true,
+}) {
   const type = safeToken(eventType, 80);
   const safeProvider = safeToken(provider, 40);
   if (!type
@@ -142,6 +173,7 @@ function recordLocalProxyResponse({ eventType, requestId, provider, statusCode }
     provider: safeProvider,
     request_id: safeToken(requestId, 128),
   };
+  if (completeRequest) completeProxyRequest(requestToken);
 }
 
 function optionalIdentity(name) {
@@ -161,6 +193,10 @@ function getGuardResultReflectState() {
       instance_id: PROXY_INSTANCE_ID,
       started_at: PROXY_STARTED_AT,
       version: optionalIdentity('AWF_VERSION') || '0.0.0-dev',
+    },
+    requests: {
+      generation: state.requestGeneration,
+      active: state.activeRequestTokens.size,
     },
     snapshot_at: new Date().toISOString(),
     last_terminal_event: state.lastTerminalEvent,
@@ -183,6 +219,8 @@ function resetGuardResultStateForTests() {
 
 module.exports = {
   GUARD_RESULT_SCHEMA_VERSION,
+  beginProxyRequest,
+  completeProxyRequest,
   recordLocalGuardRejection,
   recordLocalProxyResponse,
   recordUpstreamResponse,

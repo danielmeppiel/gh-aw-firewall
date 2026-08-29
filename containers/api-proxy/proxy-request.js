@@ -80,6 +80,7 @@ const {
 } = require('./guards/model-policy-guard');
 const { enforceGuards } = require('./proxy-guards');
 const {
+  beginProxyRequest,
   recordLocalProxyResponse,
   recordUpstreamResponse,
 } = require('./guard-result-state');
@@ -222,6 +223,8 @@ const sendUpstreamRequest = createSendUpstreamRequest({
 function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = '', bodyTransform = null, requestSigner = null) {
   const clientRequestId = req.headers['x-request-id'];
   const requestId = isValidRequestId(clientRequestId) ? clientRequestId : generateRequestId();
+  const requestToken = beginProxyRequest();
+  req.awfGuardResultRequestToken = requestToken;
   const startTime = Date.now();
 
   // Start OTEL span (no-op when OTEL is not configured).
@@ -242,6 +245,7 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
         requestId,
         provider,
         statusCode: 499,
+        requestToken,
       });
     });
   }
@@ -273,6 +277,7 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
       requestId,
       provider,
       statusCode: 400,
+      requestToken,
     });
     otel.endSpan(span, 400);
     res.writeHead(400, { 'Content-Type': 'application/json' });

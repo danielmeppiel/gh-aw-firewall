@@ -55,6 +55,7 @@ import {
   assertGuardResultTrustBoundary,
   buildTrustedDockerEnvironment,
   createGuardResultSinkFromEnvironment,
+  createGuardResultReporter,
   GuardResultReporter,
   type GuardResultSink,
 } from '../guard-result';
@@ -335,7 +336,10 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
   try {
     if (guardResultSink) {
       assertGuardResultTrustBoundary(config);
-      guardResultReporter = new GuardResultReporter(config, guardResultSink);
+      guardResultReporter = await createGuardResultReporter(
+        config,
+        guardResultSink,
+      );
       if (guardResultReporter.trustedDockerExecutable) {
         setAwfDockerExecutable(guardResultReporter.trustedDockerExecutable);
       }

@@ -205,13 +205,18 @@ describe('proxyWebSocket', () => {
         'openai',
       );
       socket.emit('close');
+      connectReq.emit('error', new Error('closed by client'));
+      connectReq.emit('close');
 
-      expect(require('./guard-result-state').getGuardResultReflectState().last_terminal_event)
+      const state = require('./guard-result-state').getGuardResultReflectState();
+      expect(state.last_terminal_event)
         .toEqual(expect.objectContaining({
           kind: 'local_response',
           type: 'websocket_client_closed_before_handshake',
           status_code: 499,
+          sequence: 1,
         }));
+      expect(state.requests.active).toBe(0);
       expect(connectReq.destroy).toHaveBeenCalled();
     });
 

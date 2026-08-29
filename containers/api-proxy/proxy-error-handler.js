@@ -54,6 +54,7 @@ function handleRequestError(err, {
     requestId,
     provider,
     statusCode,
+    requestToken: req.awfGuardResultRequestToken,
   });
   if (res.headersSent) {
     if (onHeadersSent) onHeadersSent(err);

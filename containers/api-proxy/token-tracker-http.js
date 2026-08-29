@@ -173,6 +173,7 @@ function wireListeners(proxyRes, decompressor, state, onChunk, onFinalize, res =
 
     // Finalize on decompressor end
     decompressor.on('end', finalizeOnce);
+    decompressor.once('error', finalizeOnce);
   } else {
     // No compression — parse raw chunks directly
     proxyRes.on('data', (chunk) => {

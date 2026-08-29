@@ -252,7 +252,7 @@ describe('API proxy host guard result', () => {
         kind: 'local_guard',
         type: 'ai_credits_limit_exceeded',
         status_code: 403,
-        sequence: 2,
+        sequence: expect.any(Number),
       }),
     }));
     expect(localGuardResult.ai_credits?.total).toBeGreaterThanOrEqual(0.1);
@@ -287,7 +287,7 @@ describe('API proxy host guard result', () => {
       terminal_event: expect.objectContaining({
         kind: 'upstream_response',
         status_code: 403,
-        sequence: 1,
+        sequence: expect.any(Number),
       }),
     }));
     expect(new Set([

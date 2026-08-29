@@ -63,6 +63,7 @@ function createProxyWebSocket({
     trackWebSocketTokenUsage,
     recordLocalProxyResponse,
     recordUpstreamResponse,
+    completeProxyRequest: guardResultState.completeProxyRequest,
   });
   /**
    * Handle a WebSocket upgrade request by tunnelling through the Squid proxy.
@@ -79,6 +80,7 @@ function createProxyWebSocket({
     const startTime = Date.now();
     const clientRequestId = req.headers['x-request-id'];
     const requestId = isValidRequestId(clientRequestId) ? clientRequestId : generateRequestId();
+    const requestToken = guardResultState.beginProxyRequest();
 
     const upgradeType = (req.headers['upgrade'] || '').toLowerCase();
     if (upgradeType !== 'websocket') {
@@ -92,6 +94,7 @@ function createProxyWebSocket({
         requestId,
         provider,
         statusCode: 400,
+        requestToken,
       });
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -108,6 +111,7 @@ function createProxyWebSocket({
         requestId,
         provider,
         statusCode: 400,
+        requestToken,
       });
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -117,11 +121,26 @@ function createProxyWebSocket({
     const requestModel = extractRequestModelFromUrl(req.url);
     const upstreamPath = buildUpstreamPath(req.url, targetHost, basePath);
 
-    if (enforceWebSocketGuards({ socket, logRequest, requestId, provider, requestModel }, guardDeps)) {
+    if (enforceWebSocketGuards({
+      socket,
+      logRequest,
+      requestId,
+      requestToken,
+      provider,
+      requestModel,
+    }, guardDeps)) {
       return;
     }
 
-    if (enforceWebSocketRateLimit({ limiter, metrics, logRequest, socket, requestId, provider })) {
+    if (enforceWebSocketRateLimit({
+      limiter,
+      metrics,
+      logRequest,
+      socket,
+      requestId,
+      requestToken,
+      provider,
+    })) {
       return;
     }
 
@@ -138,6 +157,7 @@ function createProxyWebSocket({
       injectHeaders,
       provider,
       requestId,
+      requestToken,
       startTime,
       upstreamPath,
       requestModel,
