@@ -33,7 +33,6 @@ export interface AwfOptions {
   copilotApiTarget?: string; // Custom Copilot API target (--copilot-api-target)
   openaiApiTarget?: string; // Custom OpenAI API target (--openai-api-target)
   anthropicApiTarget?: string; // Custom Anthropic API target (--anthropic-api-target)
-  maxAiCredits?: number; // AI-credit guard threshold
   captureGuardResult?: boolean; // Capture the internal anonymous-pipe result on fd 3
   closeGuardResultReader?: boolean; // Close the anonymous-pipe reader before AWF emits
   proxyLogsDir?: string; // Host path used for Squid and API-proxy logs
@@ -181,10 +180,6 @@ export class AwfRunner {
     if (options.noRateLimit) {
       args.push('--no-rate-limit');
     }
-    if (options.maxAiCredits !== undefined) {
-      args.push('--max-ai-credits', String(options.maxAiCredits));
-    }
-
     // Add --env-all flag
     if (options.envAll) {
       args.push('--env-all');

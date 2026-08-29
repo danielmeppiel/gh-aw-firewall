@@ -136,6 +136,11 @@ describe('API proxy host guard result', () => {
     await cleanup(false);
     await fs.rm(ATTACK_ROOT, { recursive: true, force: true });
     await fs.mkdir(ATTACK_ROOT, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      `${ATTACK_ROOT}/awf-config.json`,
+      JSON.stringify({ apiProxy: { maxAiCredits: 0.1 } }),
+      { mode: 0o600 },
+    );
     await upstream.start();
     runner = createRunner();
   });
@@ -196,7 +201,7 @@ describe('API proxy host guard result', () => {
       openaiApiTarget: GUARD_RESULT_UPSTREAM_HOST,
       topologyAttach: [GUARD_RESULT_UPSTREAM_HOST],
       volumeMounts: [`${ATTACK_ROOT}:${ATTACK_ROOT}:rw`],
-      maxAiCredits: 0.1,
+      configFile: `${ATTACK_ROOT}/awf-config.json`,
       captureGuardResult: true,
       proxyLogsDir: `${ATTACK_ROOT}/firewall-logs`,
       logLevel: 'debug' as const,
