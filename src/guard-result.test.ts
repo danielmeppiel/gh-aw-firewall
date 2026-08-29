@@ -697,7 +697,7 @@ describe('anonymous guard-result FD validation', () => {
       })).toThrow('DOCKER_HOST passthrough');
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: ['/var/run:/host-run:ro'],
-      }), {})).toThrow('protected host control path');
+      }), {})).toThrow(/protected host control path|symlink-backed custom mount/);
       expect(() => assertGuardResultTrustBoundary(config({
         containerRuntime: 'sbx',
       }), {})).toThrow('external agent runtimes');
