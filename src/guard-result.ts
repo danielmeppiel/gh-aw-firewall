@@ -242,8 +242,8 @@ interface ReporterFactoryDependencies {
 
 const defaultSinkDependencies: SinkDependencies = {
   fstatSync: (fd) => fs.fstatSync(fd),
-  readlinkSync: (targetPath) => fs.readlinkSync(targetPath),
-  readFileSync: (targetPath, encoding) => fs.readFileSync(targetPath, encoding),
+  readlinkSync: fs.readlinkSync as FdValidationDependencies['readlinkSync'],
+  readFileSync: fs.readFileSync as FdValidationDependencies['readFileSync'],
   closeSync: fs.closeSync,
   randomUUID: crypto.randomUUID,
   spawn,
@@ -311,9 +311,9 @@ interface DockerPathDependencies {
 }
 
 const defaultDockerPathDependencies: DockerPathDependencies = {
-  accessSync: (candidate, mode) => fs.accessSync(candidate, mode),
+  accessSync: fs.accessSync,
   realpathSync: (candidate) => fs.realpathSync(candidate),
-  statSync: (candidate) => fs.statSync(candidate),
+  statSync: fs.statSync,
   getRealUserHome,
   cwd: process.cwd,
   tmpdir: os.tmpdir,
