@@ -2,6 +2,7 @@
 
 const { enforceWebSocketGuards, enforceWebSocketRateLimit } = require('./websocket-guards');
 const { createWebSocketTunnel, extractRequestModelFromUrl } = require('./websocket-tunnel');
+const guardResultState = require('./guard-result-state');
 
 function createProxyWebSocket({
   limiter,
@@ -31,7 +32,8 @@ function createProxyWebSocket({
   getModelPolicyBlockState,
   buildModelPolicyError,
   trackWebSocketTokenUsage,
-  recordUpstreamResponse,
+  recordLocalProxyResponse = guardResultState.recordLocalProxyResponse,
+  recordUpstreamResponse = guardResultState.recordUpstreamResponse,
 }) {
   const guardDeps = {
     getEffectiveTokenBlockState,
@@ -59,6 +61,7 @@ function createProxyWebSocket({
     sanitizeForLog,
     shouldStripHeader,
     trackWebSocketTokenUsage,
+    recordLocalProxyResponse,
     recordUpstreamResponse,
   });
   /**
@@ -84,6 +87,12 @@ function createProxyWebSocket({
         reason: 'unsupported upgrade type',
         upgrade: sanitizeForLog(req.headers['upgrade'] || ''),
       });
+      recordLocalProxyResponse({
+        eventType: 'websocket_upgrade_rejected',
+        requestId,
+        provider,
+        statusCode: 400,
+      });
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -93,6 +102,12 @@ function createProxyWebSocket({
       logRequest('warn', 'websocket_upgrade_rejected', {
         request_id: requestId, provider, path: sanitizeForLog(req.url),
         reason: 'URL must be a relative path',
+      });
+      recordLocalProxyResponse({
+        eventType: 'websocket_url_rejected',
+        requestId,
+        provider,
+        statusCode: 400,
       });
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();

@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
 import { logger } from './logger';
 import type { DockerComposeConfig } from './types';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 
 /**
  * Map of standard Linux capability names (uppercase, without CAP_ prefix) to bit positions in CapBnd.
@@ -82,7 +82,7 @@ function parseCapabilityBoundingSet(content: string): bigint | null {
 export function getHostCapabilityBoundingSet(probeImage = 'alpine:latest'): bigint | null {
   try {
     const content = execFileSync(
-      'docker',
+      getAwfDockerExecutable(),
       ['run', '--rm', '--pull=never', '--privileged', '--network=none', '--entrypoint', '/bin/sh', probeImage, '-c', 'cat /proc/self/status'],
       { env: getLocalDockerEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 },
     );

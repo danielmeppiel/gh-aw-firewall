@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import execa from 'execa';
 import * as yaml from 'js-yaml';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { logger } from './logger';
 import { NETWORK_NAME } from './config/network-policy';
 
@@ -34,7 +34,7 @@ async function isDockerDaemonReachable(): Promise<boolean> {
   for (let attempt = 1; attempt <= DAEMON_PING_RETRIES; attempt++) {
     try {
       const result = await execa(
-        'docker',
+        getAwfDockerExecutable(),
         ['info', '--format', '{{.ServerVersion}}'],
         {
           env: getLocalDockerEnv(),
@@ -114,7 +114,7 @@ export async function connectTopologyContainers(
   for (const name of containerNames) {
     log.info(`Network-isolation: connecting container "${name}" to "${networkName}"...`);
     const result = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['network', 'connect', networkName, name],
       {
         env: getLocalDockerEnv(),
@@ -156,7 +156,7 @@ export async function getTopologyContainerIps(
   for (const name of containerNames) {
     try {
       const result = await execa(
-        'docker',
+        getAwfDockerExecutable(),
         [
           'inspect',
           '--format',

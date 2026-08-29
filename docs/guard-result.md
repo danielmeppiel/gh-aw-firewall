@@ -11,10 +11,11 @@ not change startup, cleanup, output, or child exit-code behavior.
 ## Channel
 
 `AWF_GUARD_RESULT_FD` must name a caller-created **anonymous pipe** descriptor
-number greater than or equal to 3. AWF verifies both:
+number greater than or equal to 3. AWF verifies all of the following:
 
 - `fstat(fd).isFIFO()`; and
 - `/proc/self/fd/<fd>` resolves exactly to `pipe:[<inode>]`.
+- `/proc/self/fdinfo/<fd>` reports a writable access mode.
 
 Regular files, symlink-opened files, named FIFOs, sockets, terminals, closed
 descriptors, and hosts without Linux `/proc` are rejected before the agent
@@ -30,9 +31,16 @@ API-proxy container and invalidate the trust boundary.
 Before the agent starts, AWF resolves `docker` from `PATH` to a canonical,
 root-owned, non-writable absolute executable outside every agent-writable host
 mount. Snapshot reads and post-cleanup verification use that frozen path with
-argument-array execution. A configured `--docker-host` must use the exact
-`unix:///absolute/path` grammar and its socket must be outside agent-writable
-mounts; TCP Docker endpoints are not accepted for this contract.
+argument-array execution. All Docker lifecycle and diagnostic calls use the
+same frozen executable and a minimal environment containing only `HOME`,
+`PATH`, and the canonical `DOCKER_HOST`; Docker context, config-path, TLS, and
+plugin routing overrides are rejected. A configured `--docker-host` must use
+the exact `unix:///absolute/path` grammar and its socket must be outside
+agent-writable mounts; TCP Docker endpoints are not accepted for this contract.
+
+The contract also rejects external agent runtimes, Docker API ports exposed
+through host access, and custom mounts that expose host procfs, runtime sockets,
+or the host Docker CLI configuration.
 
 AWF immediately transfers the output descriptor to a minimal AWF-owned writer
 process and closes its own copy. Docker and Compose children therefore cannot
@@ -66,9 +74,10 @@ invalid JSON, and unsupported schema versions.
 ## Lifecycle and trust boundary
 
 The API proxy maintains a secret-free in-memory event ledger. Every terminal
-local guard decision and upstream response receives a proxy-generated event
-UUID and monotonically increasing sequence. Client request IDs are included
-only for diagnostics; they do not authorize a classification.
+local guard decision, upstream response, rate limit, validation rejection, and
+transport abort receives a proxy-generated event UUID and monotonically
+increasing sequence. Client request IDs are included only for diagnostics; they
+do not authorize a classification.
 
 After the host observes the agent exit, AWF reads `/reflect` from the still-live
 API-proxy process with `docker exec`. It validates:
@@ -159,7 +168,8 @@ available. They are never used as authorization evidence.
 Classification follows `terminal_event`, not aggregate counts. An unrelated
 earlier upstream 403 therefore does not invalidate a later terminal local guard,
 and a provider 403 cannot become a credit abort merely because usage also meets
-the threshold.
+the threshold. A later `local_response` event (for example a rate limit or
+transport error) invalidates an earlier credit rejection as the terminal cause.
 
 A consumer may recognize an AI-credit abort only when all of these hold:
 

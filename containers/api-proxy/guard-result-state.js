@@ -116,6 +116,34 @@ function recordUpstreamResponse({ requestId, provider, statusCode }) {
   }
 }
 
+/**
+ * Advance the terminal sequence for a proxy-owned response that is neither an
+ * upstream response nor a security-guard decision. This prevents a prior guard
+ * event from remaining terminal after a later rate limit, validation failure,
+ * or transport abort.
+ */
+function recordLocalProxyResponse({ eventType, requestId, provider, statusCode }) {
+  const type = safeToken(eventType, 80);
+  const safeProvider = safeToken(provider, 40);
+  if (!type
+    || !safeProvider
+    || !Number.isInteger(statusCode)
+    || statusCode < 100
+    || statusCode > 599) {
+    return;
+  }
+  state.lastTerminalEvent = {
+    event_id: crypto.randomUUID(),
+    sequence: ++state.terminalSequence,
+    occurred_at: new Date().toISOString(),
+    kind: 'local_response',
+    type,
+    status_code: statusCode,
+    provider: safeProvider,
+    request_id: safeToken(requestId, 128),
+  };
+}
+
 function optionalIdentity(name) {
   const value = process.env[name]?.trim();
   return value && value.length <= 128 && SAFE_TOKEN_PATTERN.test(value) ? value : null;
@@ -156,6 +184,7 @@ function resetGuardResultStateForTests() {
 module.exports = {
   GUARD_RESULT_SCHEMA_VERSION,
   recordLocalGuardRejection,
+  recordLocalProxyResponse,
   recordUpstreamResponse,
   getGuardResultReflectState,
   resetGuardResultStateForTests,

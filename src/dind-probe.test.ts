@@ -6,6 +6,7 @@ import { probeSplitFilesystem } from './dind-probe';
 
 jest.mock('execa');
 jest.mock('./docker-host', () => ({
+  getAwfDockerExecutable: () => 'docker',
   getLocalDockerEnv: () => ({ ...process.env }),
 }));
 
@@ -242,4 +243,3 @@ describe('probeSplitFilesystem', () => {
     expect(probeOptions.reject).toBe(false);
   });
 });
-

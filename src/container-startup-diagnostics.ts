@@ -2,7 +2,7 @@ import execa from 'execa';
 import { BlockedTarget } from './types';
 import { logger } from './logger';
 import { parseDomainWithProtocol, isWildcardPattern, wildcardToRegex } from './domain-patterns';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { checkSquidLogs } from './squid-log-reader';
 
 /**
@@ -30,7 +30,7 @@ export async function didContainerFailStartup(errorMsg: string, containerName: s
 
   try {
     const result = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['inspect', containerName, '--format', '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}'],
       {
         reject: false,
@@ -56,7 +56,7 @@ export async function didContainerFailStartup(errorMsg: string, containerName: s
  */
 export async function logContainerLogsToStderr(containerName: string): Promise<void> {
   try {
-    const result = await execa('docker', ['logs', '--tail', '50', containerName], {
+    const result = await execa(getAwfDockerExecutable(), ['logs', '--tail', '50', containerName], {
       reject: false,
       env: getLocalDockerEnv(),
     });
@@ -89,7 +89,7 @@ export async function logContainerLogsToStderr(containerName: string): Promise<v
  */
 export async function detectDnsResolutionFailure(containerName: string): Promise<string | null> {
   try {
-    const result = await execa('docker', ['logs', '--tail', '50', containerName], {
+    const result = await execa(getAwfDockerExecutable(), ['logs', '--tail', '50', containerName], {
       reject: false,
       env: getLocalDockerEnv(),
     });

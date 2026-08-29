@@ -35,6 +35,7 @@ describe('websocket-tunnel', () => {
       sanitizeForLog: (v) => String(v || ''),
       shouldStripHeader: () => false,
       trackWebSocketTokenUsage: jest.fn(),
+      recordLocalProxyResponse: jest.fn(),
       recordUpstreamResponse: jest.fn(),
     });
 

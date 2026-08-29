@@ -7,6 +7,7 @@ import { isLoopbackTcpDockerHostUri } from './option-parsers';
  */
 let awfDockerHostOverride: string | undefined;
 let awfDockerExecutable = 'docker';
+let awfDockerEnvironmentOverride: NodeJS.ProcessEnv | undefined;
 
 /**
  * Sets the Docker host to use for AWF's own container operations.
@@ -35,6 +36,11 @@ export function getAwfDockerExecutable(): string {
   return awfDockerExecutable;
 }
 
+/** Freeze the minimal environment used by Docker children after trust validation. */
+export function setAwfDockerEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
+  awfDockerEnvironmentOverride = environment ? { ...environment } : undefined;
+}
+
 /**
  * Returns an environment object suitable for AWF's own docker CLI calls.
  *
@@ -52,6 +58,9 @@ export function getAwfDockerExecutable(): string {
  * environment — see generateDockerCompose for the passthrough logic.
  */
 export function getLocalDockerEnv(): NodeJS.ProcessEnv {
+  if (awfDockerEnvironmentOverride) {
+    return { ...awfDockerEnvironmentOverride };
+  }
   const env = { ...process.env };
 
   if (awfDockerHostOverride !== undefined) {

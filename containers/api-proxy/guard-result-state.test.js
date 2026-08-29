@@ -3,6 +3,7 @@
 const {
   GUARD_RESULT_SCHEMA_VERSION,
   recordLocalGuardRejection,
+  recordLocalProxyResponse,
   recordUpstreamResponse,
   getGuardResultReflectState,
   resetGuardResultStateForTests,
@@ -148,5 +149,34 @@ describe('guard result state', () => {
     const snapshot = getGuardResultReflectState();
     expect(snapshot.local_guard_rejections.count).toBe(0);
     expect(snapshot.last_terminal_event).toBeNull();
+  });
+
+  it('invalidates a prior credit guard with a later proxy-owned terminal response', () => {
+    recordLocalGuardRejection({
+      guardType: 'ai_credits_limit_exceeded',
+      requestId: 'credit-guard',
+      provider: 'openai',
+      statusCode: 403,
+      guardLogFields: {
+        total_ai_credits: 2,
+        max_ai_credits: 1,
+      },
+    });
+    recordLocalProxyResponse({
+      eventType: 'rate_limited',
+      requestId: 'later-rate-limit',
+      provider: 'openai',
+      statusCode: 429,
+    });
+
+    const snapshot = getGuardResultReflectState();
+    expect(snapshot.last_terminal_event).toEqual(expect.objectContaining({
+      kind: 'local_response',
+      type: 'rate_limited',
+      status_code: 429,
+      sequence: 2,
+    }));
+    expect(snapshot.local_guard_rejections.last_ai_credits_limit_exceeded)
+      .toEqual(expect.objectContaining({ request_id: 'credit-guard' }));
   });
 });

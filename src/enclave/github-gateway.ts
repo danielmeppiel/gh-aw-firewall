@@ -3,7 +3,7 @@ import execa from 'execa';
 import {
   ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME,
 } from '../constants';
-import { getLocalDockerEnv } from '../docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 import type { WrapperConfig } from '../types';
 import {
   ENCLAVE_GITHUB_CONTROL_NETWORK,
@@ -71,7 +71,7 @@ export function resolveEnclaveGithubGatewayContract(
 
 async function inspectExternalProxy(contract: EnclaveGithubGatewayContract): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['inspect', '--format', '{{json .}}', contract.containerName],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -103,7 +103,7 @@ async function assertControlNetworkMembership(
   contract: EnclaveGithubGatewayContract,
 ): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'inspect', '--format', '{{json .}}', ENCLAVE_GITHUB_CONTROL_NETWORK],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -142,7 +142,7 @@ async function assertExternalProxyAlias(
   contract: EnclaveGithubGatewayContract,
 ): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['inspect', '--format', '{{json .}}', contract.containerName],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -173,7 +173,7 @@ export async function connectEnclaveGithubGateway(
   const contract = resolveEnclaveGithubGatewayContract(config, env);
   await inspectExternalProxy(contract);
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'network',
       'connect',
@@ -199,7 +199,7 @@ export async function assertEnclaveGithubGatewayReady(config: WrapperConfig): Pr
   const contract = resolveEnclaveGithubGatewayContract(config);
   await assertControlNetworkMembership(contract);
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'inspect',
       '--format',
@@ -212,7 +212,7 @@ export async function assertEnclaveGithubGatewayReady(config: WrapperConfig): Pr
     throw new Error('Enclave GitHub CLI proxy did not prove the issues-read-v1 route ready');
   }
   const upstream = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'exec',
       ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME,
@@ -239,7 +239,7 @@ export async function disconnectEnclaveGithubGateway(
   if (!isEnclaveGithubEnabled(config) || config.keepContainers) return;
   const contract = resolveEnclaveGithubGatewayContract(config, env);
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'disconnect', '-f', ENCLAVE_GITHUB_CONTROL_NETWORK, contract.containerName],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -251,7 +251,7 @@ export async function disconnectEnclaveGithubGateway(
 export async function shutdownEnclaveGithubCliProxy(config: WrapperConfig): Promise<void> {
   if (!isEnclaveGithubEnabled(config) || config.keepContainers) return;
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['stop', '--time', '5', ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME],
     { env: getLocalDockerEnv(), reject: false, timeout: 15_000 },
   );

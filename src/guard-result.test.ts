@@ -3,10 +3,12 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   assertGuardResultTrustBoundary,
+  buildTrustedDockerEnvironment,
   createGuardResultSinkFromEnvironment,
   GUARD_RESULT_FD_ENV,
   GuardResultReporter,
   parseGuardResultDockerHost,
+  resolveTrustedDockerHost,
   resolveTrustedDockerExecutable,
   type GuardResultRecord,
   type GuardResultSink,
@@ -79,6 +81,19 @@ function upstreamEvent(
   };
 }
 
+function localResponseEvent(sequence = 2) {
+  return {
+    event_id: SUCCESS_EVENT_ID,
+    sequence,
+    occurred_at: '2026-08-28T11:59:57.000Z',
+    kind: 'local_response',
+    type: 'rate_limited',
+    status_code: 429,
+    provider: 'copilot',
+    request_id: 'rate-limited-request',
+  };
+}
+
 interface ReflectOptions {
   invocationId?: string;
   githubRunId?: string | null;
@@ -87,7 +102,10 @@ interface ReflectOptions {
   total?: number;
   configuredMax?: number | null;
   effectiveMax?: number;
-  terminal?: ReturnType<typeof localCreditEvent> | ReturnType<typeof upstreamEvent> | null;
+  terminal?: ReturnType<typeof localCreditEvent>
+    | ReturnType<typeof localResponseEvent>
+    | ReturnType<typeof upstreamEvent>
+    | null;
   localEvent?: ReturnType<typeof localCreditEvent> | null;
   lastAiCreditsEvent?: ReturnType<typeof localCreditEvent> | null;
   upstream403Event?: ReturnType<typeof upstreamEvent> | null;
@@ -171,6 +189,7 @@ function reporter(
     {
       now: () => NOW,
       resolveDockerExecutable: () => '/usr/bin/docker',
+      resolveDockerHost: () => 'unix:///run/docker.sock',
       readProxyReflect: async () => rawReflect,
       verifyContainersRemoved: async () => true,
     },
@@ -322,6 +341,30 @@ describe('GuardResultReporter', () => {
     }));
   });
 
+  it('does not authorize a stale credit guard after a later local rate limit', async () => {
+    const priorGuard = localCreditEvent(1, 1.25);
+    const laterRateLimit = localResponseEvent(2);
+    const sink = new MemorySink();
+    const instance = reporter(sink, reflectJson({
+      terminal: laterRateLimit,
+      localEvent: priorGuard,
+      lastAiCreditsEvent: priorGuard,
+      total: 1.25,
+    }));
+
+    await instance.captureBeforeCleanup('/tmp/awf-test', 'post_agent', 86);
+    await instance.emitAfterCleanup();
+
+    expect(sink.records[0]).toEqual(expect.objectContaining({
+      classification: 'indeterminate',
+      reason: 'local_proxy_response',
+      terminal_event: expect.objectContaining({
+        kind: 'local_response',
+        type: 'rate_limited',
+      }),
+    }));
+  });
+
   it.each([
     ['missing guard state', JSON.stringify({ ai_credits: {} }), 'missing_proxy_state'],
     ['malformed JSON', '{not-json', 'malformed_proxy_reflect'],
@@ -407,6 +450,7 @@ describe('GuardResultReporter', () => {
       {
         now: () => NOW,
         resolveDockerExecutable: () => '/usr/bin/docker',
+        resolveDockerHost: () => 'unix:///run/docker.sock',
         readProxyReflect: async () => reflectJson({
           terminal: terminalGuard,
           localEvent: terminalGuard,
@@ -515,6 +559,7 @@ describe('anonymous guard-result FD validation', () => {
     expect(() => createGuardResultSinkFromEnvironment(environment, {
       fstatSync: () => ({ isFIFO: () => false }),
       readlinkSync: jest.fn(),
+      readFileSync: jest.fn(),
       closeSync: jest.fn(),
       randomUUID: () => INVOCATION_ID,
       spawn,
@@ -535,6 +580,7 @@ describe('anonymous guard-result FD validation', () => {
         throw new Error('EBADF');
       },
       readlinkSync: jest.fn(),
+      readFileSync: jest.fn(),
     })).toThrow('descriptor is not open');
 
     expect(() => validateAnonymousPipeFd(9, {
@@ -542,6 +588,7 @@ describe('anonymous guard-result FD validation', () => {
       readlinkSync: () => {
         throw new Error('ENOENT');
       },
+      readFileSync: jest.fn(),
     })).toThrow('requires Linux /proc');
   });
 
@@ -555,6 +602,9 @@ describe('anonymous guard-result FD validation', () => {
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: ['/var/run:/host-run:ro'],
       }), {})).toThrow('protected host control path');
+      expect(() => assertGuardResultTrustBoundary(config({
+        containerRuntime: 'sbx',
+      }), {})).toThrow('external agent runtimes');
     });
 
     it('rejects host procfs mounts that could address another process descriptor', () => {
@@ -563,6 +613,9 @@ describe('anonymous guard-result FD validation', () => {
       }), {})).toThrow('protected host control path');
       expect(() => assertGuardResultTrustBoundary(config({
         volumeMounts: ['/:/host-root:ro'],
+      }), {})).toThrow('protected host control path');
+      expect(() => assertGuardResultTrustBoundary(config({
+        volumeMounts: ['/proc/1/fd:/host-fds:ro'],
       }), {})).toThrow('protected host control path');
     });
 
@@ -625,12 +678,42 @@ describe('anonymous guard-result FD validation', () => {
         awfDockerHost: 'tcp://localhost:2375',
       }), {})).toThrow('cannot be proven unreachable');
     });
+
+    it('rejects Docker routing overrides and host-exposed daemon ports', () => {
+      for (const name of [
+        'DOCKER_CONTEXT',
+        'DOCKER_CONFIG',
+        'DOCKER_TLS_VERIFY',
+        'DOCKER_CERT_PATH',
+        'DOCKER_CLI_PLUGIN_EXTRA_DIRS',
+      ]) {
+        expect(() => assertGuardResultTrustBoundary(config({
+          additionalEnv: { [name]: 'attacker-controlled' },
+        }), {})).toThrow(name);
+      }
+      expect(() => assertGuardResultTrustBoundary(config({
+        enableHostAccess: true,
+        allowHostServicePorts: '443,2375',
+      }), {})).toThrow('exposes a Docker API port');
+      expect(() => assertGuardResultTrustBoundary(config({
+        enableHostAccess: true,
+        allowHostPorts: '2000-3000',
+      }), {})).toThrow('exposes a Docker API port');
+    });
+
+    it('allows host access that does not expose a Docker API endpoint', () => {
+      expect(() => assertGuardResultTrustBoundary(config({
+        enableHostAccess: true,
+        allowHostServicePorts: '443',
+      }), {})).not.toThrow();
+    });
   });
 
   describe('trusted Docker executable resolution', () => {
     function dockerStats() {
       return {
         isFile: () => true,
+        isSocket: () => false,
         uid: 0,
         mode: 0o100755,
       } as fs.Stats;
@@ -708,6 +791,69 @@ describe('anonymous guard-result FD validation', () => {
         )).toThrow('root-owned and not group/world-writable');
       }
     });
+
+    it('resolves and freezes the canonical Unix Docker endpoint', () => {
+      const host = resolveTrustedDockerHost(
+        config({
+          workDir: '/secure/work',
+          awfDockerHost: 'unix:///var/run/docker.sock',
+        }),
+        { GITHUB_WORKSPACE: '/workspace' },
+        {
+          accessSync: jest.fn(),
+          realpathSync: (candidate) => (
+            candidate === '/var/run/docker.sock' ? '/run/docker.sock' : candidate
+          ),
+          statSync: () => ({
+            isFile: () => false,
+            isSocket: () => true,
+            uid: 0,
+            mode: 0o140660,
+          }),
+          getRealUserHome: () => '/home/runner',
+          cwd: () => '/workspace',
+          tmpdir: () => '/tmp',
+        },
+      );
+
+      expect(host).toBe('unix:///run/docker.sock');
+    });
+
+    it('rejects a Docker socket symlink that resolves into agent-writable tmp', () => {
+      expect(() => resolveTrustedDockerHost(
+        config({
+          workDir: '/secure/work',
+          awfDockerHost: 'unix:///safe/docker.sock',
+        }),
+        { GITHUB_WORKSPACE: '/workspace' },
+        {
+          accessSync: jest.fn(),
+          realpathSync: (candidate) => (
+            candidate === '/safe/docker.sock' ? '/tmp/attacker.sock' : candidate
+          ),
+          statSync: () => ({
+            isFile: () => false,
+            isSocket: () => true,
+            uid: 0,
+            mode: 0o140660,
+          }),
+          getRealUserHome: () => '/home/runner',
+          cwd: () => '/workspace',
+          tmpdir: () => '/tmp',
+        },
+      )).toThrow('agent-controlled path');
+    });
+
+    it('builds a minimal Docker child environment with no routing overrides', () => {
+      expect(buildTrustedDockerEnvironment(
+        '/usr/bin/docker',
+        'unix:///run/docker.sock',
+      )).toEqual({
+        HOME: expect.any(String),
+        PATH: expect.stringMatching(/^\/usr\/bin:/),
+        DOCKER_HOST: 'unix:///run/docker.sock',
+      });
+    });
   });
 
   it('rejects a precreated regular file and a symlink opened to that file', () => {
@@ -735,6 +881,7 @@ describe('anonymous guard-result FD validation', () => {
     const dependencies = {
       fstatSync: jest.fn(() => ({ isFIFO: () => true } as fs.Stats)),
       readlinkSync: jest.fn(() => 'pipe:[123456]'),
+      readFileSync: jest.fn(() => 'flags:\t01\n'),
     };
 
     expect(() => validateAnonymousPipeFd(3, dependencies)).not.toThrow();
@@ -744,9 +891,18 @@ describe('anonymous guard-result FD validation', () => {
     const dependencies = {
       fstatSync: jest.fn(() => ({ isFIFO: () => true } as fs.Stats)),
       readlinkSync: jest.fn(() => '/tmp/gh-aw/attacker-fifo'),
+      readFileSync: jest.fn(() => 'flags:\t01\n'),
     };
 
     expect(() => validateAnonymousPipeFd(3, dependencies))
       .toThrow('named FIFOs and filesystem-backed descriptors are rejected');
+  });
+
+  it('rejects the read end of an anonymous pipe before agent launch', () => {
+    expect(() => validateAnonymousPipeFd(3, {
+      fstatSync: () => ({ isFIFO: () => true }),
+      readlinkSync: () => 'pipe:[123456]',
+      readFileSync: () => 'flags:\t00\n',
+    })).toThrow('descriptor is not writable');
   });
 });

@@ -11,7 +11,7 @@ import {
   ENCLAVE_AGENT_CLI_PROXY_CONTAINER_NAME,
   ENCLAVE_MCP_SERVER_CONTAINER_NAME,
 } from './constants';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { isAgentExternallyKilled, markAgentExternallyKilled } from './container-lifecycle-state';
 import {
   didContainerFailStartup,
@@ -28,6 +28,18 @@ const MAX_GVISOR_AGENT_RETRIES = 1;
 // Containers that exit within this window are assumed to have crashed during
 // Node/V8 initialisation (before any agent work began) and are safe to restart.
 const GVISOR_STARTUP_CRASH_WINDOW_MS = 30_000;
+
+export function parseDockerWaitExitCode(output: string): number {
+  const normalized = output.trim();
+  if (!/^(?:0|[1-9][0-9]{0,2})$/.test(normalized)) {
+    throw new Error('Docker returned a malformed agent exit code');
+  }
+  const exitCode = Number(normalized);
+  if (exitCode > 255) {
+    throw new Error('Docker returned an out-of-range agent exit code');
+  }
+  return exitCode;
+}
 
 class InfrastructureReadinessError extends Error {}
 class PostReadinessAgentStartupError extends Error {}
@@ -48,7 +60,7 @@ async function runDockerComposeUp(workDir: string, composeArgs: string[]): Promi
   // runners and break assertions that check for agent command output.
   // All AWF informational output goes to stderr (via logger), so this
   // keeps the output consistent. Users still see progress in their terminal.
-  await execa('docker', composeArgs, {
+  await execa(getAwfDockerExecutable(), composeArgs, {
     cwd: workDir,
     stdout: process.stderr,
     stderr: 'inherit',
@@ -76,7 +88,7 @@ async function attemptContainerStartup(
       squidOnlyArgs.push('--pull', 'never');
     }
     squidOnlyArgs.push('squid-proxy');
-    await execa('docker', squidOnlyArgs, {
+    await execa(getAwfDockerExecutable(), squidOnlyArgs, {
       cwd: workDir,
       stdout: process.stderr,
       stderr: 'inherit',
@@ -89,7 +101,7 @@ async function attemptContainerStartup(
 
   try {
     if (onInfrastructureReady) {
-      const listed = await execa('docker', ['compose', 'config', '--services'], {
+      const listed = await execa(getAwfDockerExecutable(), ['compose', 'config', '--services'], {
         cwd: workDir,
         env: getLocalDockerEnv(),
       });
@@ -301,7 +313,7 @@ export async function startContainers(
   // This handles orphaned containers from failed/interrupted previous runs
   logger.debug('Removing any existing containers with conflicting names...');
   try {
-    await execa('docker', [
+    await execa(getAwfDockerExecutable(), [
       'rm',
       '-f',
       SQUID_CONTAINER_NAME,
@@ -364,7 +376,7 @@ export async function startContainers(
 async function isGvisorStartupCrash(containerName: string): Promise<boolean> {
   try {
     const { stdout } = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['inspect', '--format', '{{.State.StartedAt}} {{.State.FinishedAt}}', containerName],
       { reject: false, env: getLocalDockerEnv() }
     );
@@ -392,7 +404,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
       // Stream logs in real-time using docker logs -f (follow mode)
       // Run this in the background and wait for the container to exit separately
       const logArgs = ['logs', ...(logsSince ? ['--since', logsSince] : []), '-f', AGENT_CONTAINER_NAME];
-      const logsProcess = execa('docker', logArgs, {
+      const logsProcess = execa(getAwfDockerExecutable(), logArgs, {
         stdio: 'inherit',
         reject: false,
         env: getLocalDockerEnv(),
@@ -406,7 +418,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         if (remainingMs <= 0) {
           // No time left (budget exhausted by a previous attempt).
           logger.warn(`Agent command timed out after ${agentTimeoutMinutes} minutes, stopping container...`);
-          await execa('docker', ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv() });
+          await execa(getAwfDockerExecutable(), ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv() });
           await logsProcess;
           return 124;
         }
@@ -414,7 +426,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         logger.info(`Agent timeout: ${agentTimeoutMinutes} minutes`);
 
         // Race docker wait against the remaining budget.
-        const waitPromise = execa('docker', ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv() }).then(result => ({
+        const waitPromise = execa(getAwfDockerExecutable(), ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv() }).then(result => ({
           type: 'completed' as const,
           exitCodeStr: result.stdout,
         }));
@@ -429,17 +441,17 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
         if (raceResult.type === 'timeout') {
           logger.warn(`Agent command timed out after ${agentTimeoutMinutes} minutes, stopping container...`);
           // Stop the container gracefully (10 second grace period before SIGKILL)
-          await execa('docker', ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv() });
+          await execa(getAwfDockerExecutable(), ['stop', '-t', '10', AGENT_CONTAINER_NAME], { reject: false, env: getLocalDockerEnv() });
           exitCode = 124; // Standard timeout exit code (same as coreutils timeout)
         } else {
           // Clear the timeout timer so it doesn't keep the event loop alive
           clearTimeout(timeoutTimer!);
-          exitCode = parseInt(raceResult.exitCodeStr.trim(), 10);
+          exitCode = parseDockerWaitExitCode(raceResult.exitCodeStr);
         }
       } else {
         // No timeout - wait indefinitely
-        const { stdout: exitCodeStr } = await execa('docker', ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv() });
-        exitCode = parseInt(exitCodeStr.trim(), 10);
+        const { stdout: exitCodeStr } = await execa(getAwfDockerExecutable(), ['wait', AGENT_CONTAINER_NAME], { env: getLocalDockerEnv() });
+        exitCode = parseDockerWaitExitCode(exitCodeStr);
       }
 
       // Wait for the logs process to finish (it should exit automatically when container stops)
@@ -469,7 +481,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
           `gVisor agent exited with code ${exitCode} before startup completed; retrying container launch (${attempt}/${MAX_GVISOR_AGENT_RETRIES})...`
         );
         const logsSince = new Date().toISOString();
-        await execa('docker', ['start', AGENT_CONTAINER_NAME], {
+        await execa(getAwfDockerExecutable(), ['start', AGENT_CONTAINER_NAME], {
           stdout: process.stderr,
           stderr: 'inherit',
           env: getLocalDockerEnv(),
@@ -519,7 +531,7 @@ export async function runAgentCommand(workDir: string, allowedDomains: string[],
 export async function fastKillAgentContainer(stopTimeoutSeconds = 3): Promise<void> {
   markAgentExternallyKilled();
   try {
-    await execa('docker', ['stop', '-t', String(stopTimeoutSeconds), AGENT_CONTAINER_NAME], {
+    await execa(getAwfDockerExecutable(), ['stop', '-t', String(stopTimeoutSeconds), AGENT_CONTAINER_NAME], {
       reject: false,
       timeout: (stopTimeoutSeconds + 5) * 1000, // hard deadline on the stop command itself
       env: getLocalDockerEnv(),

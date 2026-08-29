@@ -42,9 +42,13 @@ import {
   shutdownEnclaveGithubCliProxy,
 } from '../enclave/github-gateway';
 import type { WrapperConfig } from '../types';
-import { setAwfDockerExecutable } from '../docker-host';
+import {
+  setAwfDockerEnvironment,
+  setAwfDockerExecutable,
+} from '../docker-host';
 import {
   assertGuardResultTrustBoundary,
+  buildTrustedDockerEnvironment,
   createGuardResultSinkFromEnvironment,
   GuardResultReporter,
   type GuardResultSink,
@@ -312,6 +316,13 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
       if (guardResultReporter.trustedDockerExecutable) {
         setAwfDockerExecutable(guardResultReporter.trustedDockerExecutable);
       }
+      if (guardResultReporter.trustedDockerExecutable
+        && guardResultReporter.trustedDockerHost) {
+        setAwfDockerEnvironment(buildTrustedDockerEnvironment(
+          guardResultReporter.trustedDockerExecutable,
+          guardResultReporter.trustedDockerHost,
+        ));
+      }
     }
   } catch (error) {
     await guardResultSink?.closeWithoutResult();
@@ -331,7 +342,9 @@ export function createMainAction(getOptionValueSource: OptionSourceResolver) {
 
   // Apply --docker-host override for AWF's own container operations.
   // This must be called before startContainers/stopContainers/runAgentCommand.
-  setAwfDockerHost(config.awfDockerHost);
+  setAwfDockerHost(
+    guardResultReporter?.trustedDockerHost ?? config.awfDockerHost,
+  );
 
   // Auto-detect split filesystem in DinD environments when no explicit prefix is set.
   // This probe runs a lightweight container to check if the daemon can see runner paths.

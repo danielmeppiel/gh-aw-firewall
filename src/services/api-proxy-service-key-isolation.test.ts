@@ -79,6 +79,11 @@ describe('API proxy sidecar: API key isolation', () => {
               openaiApiKey: 'sk-test-key',
               envAll: true,
               guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
+              additionalEnv: {
+                DOCKER_HOST: 'tcp://attacker:2375',
+                DOCKER_CONTEXT: 'attacker',
+                DOCKER_CONFIG: '/tmp/gh-aw/docker-config',
+              },
             };
             const result = generateDockerCompose(
               configWithProxy,
@@ -93,6 +98,9 @@ describe('API proxy sidecar: API key isolation', () => {
             expect(proxyEnv.AWF_GUARD_RESULT_INVOCATION_ID)
               .toBe('123e4567-e89b-42d3-a456-426614174000');
             expect(JSON.stringify(result.services.agent)).not.toContain('AWF_GUARD_RESULT');
+            expect(JSON.stringify(result.services.agent)).not.toContain('DOCKER_CONTEXT');
+            expect(JSON.stringify(result.services.agent)).not.toContain('DOCKER_CONFIG');
+            expect(JSON.stringify(result.services.agent)).not.toContain('tcp://attacker:2375');
             expect(JSON.stringify(result)).not.toContain('AWF_GUARD_RESULT_FD');
           });
         });

@@ -1,5 +1,9 @@
 const { EventEmitter } = require('events');
 const { enforceWebSocketRateLimit } = require('./websocket-guards');
+const {
+  getGuardResultReflectState,
+  resetGuardResultStateForTests,
+} = require('./guard-result-state');
 
 function makeSocket() {
   const socket = new EventEmitter();
@@ -9,6 +13,8 @@ function makeSocket() {
 }
 
 describe('websocket-guards', () => {
+  beforeEach(() => resetGuardResultStateForTests());
+
   it('blocks and returns 429 when rate limit is exceeded', () => {
     const limiter = { check: jest.fn(() => ({ allowed: false, limitType: 'requests', limit: 10, retryAfter: 5 })) };
     const metrics = { increment: jest.fn() };
@@ -27,6 +33,12 @@ describe('websocket-guards', () => {
     expect(blocked).toBe(true);
     expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 429 Too Many Requests'));
     expect(socket.destroy).toHaveBeenCalled();
+    expect(getGuardResultReflectState().last_terminal_event)
+      .toEqual(expect.objectContaining({
+        kind: 'local_response',
+        type: 'websocket_rate_limited',
+        status_code: 429,
+      }));
   });
 
   it('allows request when rate limit check passes', () => {

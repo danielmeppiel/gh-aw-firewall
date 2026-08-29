@@ -25,6 +25,7 @@ const { sanitizeForLog, logRequest } = require('./logging');
 const metrics = require('./metrics');
 const { getAndClearPendingSteeringMessage } = require('./guards/effective-token-guard');
 const { getAndClearPendingTimeoutSteeringMessage } = require('./guards/timeout-steering');
+const { recordLocalProxyResponse } = require('./guard-result-state');
 
 /** Maximum request body size: 10 MB to prevent DoS via large payloads. */
 const MAX_BODY_SIZE = 10 * 1024 * 1024;
@@ -97,6 +98,12 @@ function createBodyHandler({ handleRequestError, otel }) {
           path: sanitizeForLog(req.url), duration_ms: duration,
           upstream_host: targetHost,
         });
+        recordLocalProxyResponse({
+          eventType: 'request_aborted',
+          requestId,
+          provider,
+          statusCode: 499,
+        });
         otel.endSpan(span, 0);
         settle(null);
       });
@@ -122,6 +129,12 @@ function createBodyHandler({ handleRequestError, otel }) {
             request_id: requestId, provider, method: req.method,
             path: sanitizeForLog(req.url), status: 413, duration_ms: duration,
             request_bytes: totalBytes, upstream_host: targetHost,
+          });
+          recordLocalProxyResponse({
+            eventType: 'payload_too_large',
+            requestId,
+            provider,
+            statusCode: 413,
           });
           otel.endSpan(span, 413);
           if (!res.headersSent) res.writeHead(413, { 'Content-Type': 'application/json' });

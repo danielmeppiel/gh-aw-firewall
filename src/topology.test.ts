@@ -13,6 +13,7 @@ import {
 
 jest.mock('execa');
 jest.mock('./docker-host', () => ({
+  getAwfDockerExecutable: () => 'docker',
   getLocalDockerEnv: () => ({ ...process.env }),
 }));
 jest.mock('./logger', () => ({

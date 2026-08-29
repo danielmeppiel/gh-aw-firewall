@@ -3,7 +3,7 @@ import * as https from 'https';
 import execa from 'execa';
 import { TIMING_BUCKETS_MS } from '../bounded-execution';
 import { ENCLAVE_MCP_SERVER_CONTAINER_NAME } from '../constants';
-import { getLocalDockerEnv } from '../docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 import type { WrapperConfig } from '../types';
 import {
   ENCLAVE_MCP_CONTROL_NETWORK,
@@ -233,7 +233,7 @@ export function resolveEnclaveGatewayContract(
 
 async function inspectGateway(contract: EnclaveGatewayContract): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['inspect', '--format', '{{json .}}', contract.containerName],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -263,7 +263,7 @@ async function inspectGateway(contract: EnclaveGatewayContract): Promise<void> {
 
 async function assertControlNetworkMembership(contract: EnclaveGatewayContract): Promise<void> {
   const result = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'inspect', '--format', '{{json .Containers}}', ENCLAVE_MCP_CONTROL_NETWORK],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -290,7 +290,7 @@ export async function connectEnclaveGateway(
   const contract = resolveEnclaveGatewayContract(config, env);
   await inspectGateway(contract);
   const connected = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'connect', ENCLAVE_MCP_CONTROL_NETWORK, contract.containerName],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );
@@ -511,7 +511,7 @@ export async function shutdownEnclaveGateway(
   const contract = resolveEnclaveGatewayContract(config, env);
   const drainTimeoutSeconds = ENCLAVE_MCP_OPERATION_TIMEOUT_SECONDS;
   const stopResult = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['compose', 'stop', '-t', String(drainTimeoutSeconds), 'enclave-mcp-server'],
     {
       cwd: config.workDir,
@@ -524,7 +524,7 @@ export async function shutdownEnclaveGateway(
     throw new Error('Failed to drain the enclave MCP server before audit preservation');
   }
   const inspectResult = await execa(
-    'docker',
+    getAwfDockerExecutable(),
     [
       'inspect',
       '--format={{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.Error}}',
@@ -539,7 +539,7 @@ export async function shutdownEnclaveGateway(
     );
   }
   await execa(
-    'docker',
+    getAwfDockerExecutable(),
     ['network', 'disconnect', '-f', ENCLAVE_MCP_CONTROL_NETWORK, contract.containerName],
     { env: getLocalDockerEnv(), reject: false, timeout: 10_000 },
   );

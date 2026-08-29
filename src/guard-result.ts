@@ -46,6 +46,7 @@ export type GuardResultFailureReason =
   | 'stale_proxy_reflect'
   | 'workflow_failure'
   | 'other_local_guard'
+  | 'local_proxy_response'
   | 'threshold_reached_without_rejection'
   | 'guard_rejection_without_agent_failure';
 
@@ -62,7 +63,7 @@ interface ProxyEventBase {
   event_id: string;
   sequence: number;
   occurred_at: string;
-  kind: 'local_guard' | 'upstream_response';
+  kind: 'local_guard' | 'local_response' | 'upstream_response';
   status_code: number;
   provider: string;
   request_id: string | null;
@@ -80,7 +81,12 @@ interface UpstreamEvent extends ProxyEventBase {
   kind: 'upstream_response';
 }
 
-type TerminalEvent = LocalGuardEvent | UpstreamEvent;
+interface LocalResponseEvent extends ProxyEventBase {
+  kind: 'local_response';
+  type: string;
+}
+
+type TerminalEvent = LocalGuardEvent | LocalResponseEvent | UpstreamEvent;
 
 interface ProxyEvidence {
   invocationTelemetry: {
@@ -173,6 +179,7 @@ export interface GuardResultLifecycle {
 interface FdValidationDependencies {
   fstatSync: (fd: number) => Pick<fs.Stats, 'isFIFO'>;
   readlinkSync: (targetPath: string) => string | Buffer;
+  readFileSync: (targetPath: string, encoding: BufferEncoding) => string;
 }
 
 interface SinkDependencies extends FdValidationDependencies {
@@ -187,6 +194,10 @@ interface ReporterDependencies {
     config: WrapperConfig,
     environment: NodeJS.ProcessEnv,
   ) => string;
+  resolveDockerHost: (
+    config: WrapperConfig,
+    environment: NodeJS.ProcessEnv,
+  ) => string;
   readProxyReflect: (workDir: string, dockerExecutable: string) => Promise<string>;
   verifyContainersRemoved: (dockerExecutable: string) => Promise<boolean>;
 }
@@ -194,6 +205,7 @@ interface ReporterDependencies {
 const defaultSinkDependencies: SinkDependencies = {
   fstatSync: (fd) => fs.fstatSync(fd),
   readlinkSync: (targetPath) => fs.readlinkSync(targetPath),
+  readFileSync: (targetPath, encoding) => fs.readFileSync(targetPath, encoding),
   closeSync: fs.closeSync,
   randomUUID: crypto.randomUUID,
   spawn,
@@ -244,10 +256,17 @@ function isPathAncestorOrSame(ancestor: string, target: string): boolean {
     || target.startsWith(`${normalized}/`);
 }
 
+function pathsOverlap(left: string, right: string): boolean {
+  return isPathAncestorOrSame(left, right)
+    || isPathAncestorOrSame(right, left);
+}
+
 interface DockerPathDependencies {
   accessSync: (candidate: string, mode?: number) => void;
   realpathSync: (candidate: string) => string;
-  statSync: (candidate: string) => Pick<fs.Stats, 'isFile' | 'uid' | 'mode'>;
+  statSync: (
+    candidate: string,
+  ) => Pick<fs.Stats, 'isFile' | 'isSocket' | 'uid' | 'mode'>;
   getRealUserHome: () => string;
   cwd: () => string;
   tmpdir: () => string;
@@ -340,6 +359,70 @@ function buildAgentWritableRoots(
   return roots.map((root) => canonicalizeForComparison(root, dependencies));
 }
 
+export function resolveTrustedDockerHost(
+  config: WrapperConfig,
+  environment: NodeJS.ProcessEnv = process.env,
+  dependencies: DockerPathDependencies = defaultDockerPathDependencies,
+): string {
+  const configured = config.awfDockerHost || 'unix:///var/run/docker.sock';
+  const parsed = parseGuardResultDockerHost(configured);
+  if (parsed.kind === 'tcp') {
+    throw new Error(
+      'Invalid AWF guard-result configuration: a TCP Docker endpoint cannot be proven unreachable from the agent',
+    );
+  }
+
+  const writableRoots = buildAgentWritableRoots(config, environment, dependencies);
+  const lexicalSocketPath = path.resolve(parsed.socketPath);
+  if (writableRoots.some((root) => isPathAncestorOrSame(root, lexicalSocketPath))) {
+    throw new Error(
+      `Invalid AWF guard-result configuration: Docker socket is inside an agent-writable path: ${lexicalSocketPath}`,
+    );
+  }
+
+  let socketPath: string;
+  try {
+    socketPath = dependencies.realpathSync(parsed.socketPath);
+  } catch {
+    throw new Error(
+      `Invalid AWF guard-result configuration: Docker socket does not resolve: ${parsed.socketPath}`,
+    );
+  }
+  const socketStats = dependencies.statSync(socketPath);
+  if (!socketStats.isSocket()) {
+    throw new Error(
+      `Invalid AWF guard-result configuration: Docker endpoint is not a Unix socket: ${socketPath}`,
+    );
+  }
+  if (isPathAncestorOrSame('/proc', socketPath)
+    || writableRoots.some((root) => isPathAncestorOrSame(root, socketPath))) {
+    throw new Error(
+      `Invalid AWF guard-result configuration: Docker socket resolves through an agent-controlled path: ${socketPath}`,
+    );
+  }
+  return `unix://${socketPath}`;
+}
+
+export function buildTrustedDockerEnvironment(
+  dockerExecutable: string,
+  dockerHost: string,
+): NodeJS.ProcessEnv {
+  const searchDirectories = [
+    path.dirname(dockerExecutable),
+    '/usr/local/sbin',
+    '/usr/local/bin',
+    '/usr/sbin',
+    '/usr/bin',
+    '/sbin',
+    '/bin',
+  ];
+  return {
+    HOME: getRealUserHome(),
+    PATH: [...new Set(searchDirectories)].join(path.delimiter),
+    DOCKER_HOST: dockerHost,
+  };
+}
+
 export function resolveTrustedDockerExecutable(
   config: WrapperConfig,
   environment: NodeJS.ProcessEnv = process.env,
@@ -394,13 +477,19 @@ export function assertGuardResultTrustBoundary(
       'Invalid AWF guard-result configuration: --enable-dind gives the agent control of the proxy container',
     );
   }
+  if (config.containerRuntime === 'sbx'
+    || config.containerRuntime === 'cloud-hypervisor') {
+    throw new Error(
+      'Invalid AWF guard-result configuration: external agent runtimes are not supported by the host guard-result trust boundary',
+    );
+  }
 
-  let envFileDockerHost: string | undefined;
+  let envFile: Record<string, string> = {};
   if (config.envFile) {
-    envFileDockerHost = readEnvFile(config.envFile).DOCKER_HOST?.trim();
+    envFile = readEnvFile(config.envFile);
   }
   const agentDockerHost = config.additionalEnv?.DOCKER_HOST?.trim()
-    || envFileDockerHost
+    || envFile.DOCKER_HOST?.trim()
     || environment.DOCKER_HOST?.trim();
   if (agentDockerHost) {
     throw new Error(
@@ -408,6 +497,48 @@ export function assertGuardResultTrustBoundary(
     );
   }
 
+  for (const name of [
+    'DOCKER_CONTEXT',
+    'DOCKER_CONFIG',
+    'DOCKER_TLS',
+    'DOCKER_TLS_VERIFY',
+    'DOCKER_CERT_PATH',
+    'DOCKER_CLI_PLUGIN_EXTRA_DIRS',
+  ]) {
+    const value = config.additionalEnv?.[name]?.trim()
+      || envFile[name]?.trim()
+      || environment[name]?.trim();
+    if (value) {
+      throw new Error(
+        `Invalid AWF guard-result configuration: ${name} is incompatible with the frozen Docker control path`,
+      );
+    }
+  }
+
+  const dockerApiPorts = [2375, 2376, 2377, 4243, 4244];
+  for (const specification of [
+    config.allowHostPorts,
+    config.allowHostServicePorts,
+  ].filter((value): value is string => Boolean(value))) {
+    const exposesDockerApi = specification.split(',').some((entry) => {
+      const [startText, endText = startText] = entry.trim().split('-');
+      const start = Number(startText);
+      const end = Number(endText);
+      return dockerApiPorts.some((port) => (
+        Number.isInteger(start)
+        && Number.isInteger(end)
+        && start <= port
+        && port <= end
+      ));
+    });
+    if (exposesDockerApi) {
+      throw new Error(
+        'Invalid AWF guard-result configuration: host access exposes a Docker API port to the agent',
+      );
+    }
+  }
+
+  let configuredDockerSocketPath: string | undefined;
   if (config.awfDockerHost) {
     let dockerHost: GuardResultDockerHost;
     try {
@@ -429,6 +560,7 @@ export function assertGuardResultTrustBoundary(
       dockerHost.socketPath,
       defaultDockerPathDependencies,
     );
+    configuredDockerSocketPath = socketPath;
     if (isPathAncestorOrSame('/proc', socketPath)) {
       throw new Error(
         `Invalid AWF guard-result configuration: Docker socket resolves through host procfs: ${socketPath}`,
@@ -452,10 +584,19 @@ export function assertGuardResultTrustBoundary(
     '/run/docker.sock',
     '/run/containerd/containerd.sock',
     '/run/podman/podman.sock',
+    path.join(getRealUserHome(), '.docker'),
+    ...(configuredDockerSocketPath ? [configuredDockerSocketPath] : []),
   ];
+  const workspacePath = path.resolve(environment.GITHUB_WORKSPACE || process.cwd());
+  const defaultDockerConfigPath = path.resolve(getRealUserHome(), '.docker');
+  if (isPathAncestorOrSame(workspacePath, defaultDockerConfigPath)) {
+    throw new Error(
+      'Invalid AWF guard-result configuration: workspace exposes the Docker CLI configuration to the agent',
+    );
+  }
   for (const mount of config.volumeMounts ?? []) {
     const source = mount.split(':', 1)[0].replace(/\/+$/, '') || '/';
-    if (protectedHostPaths.some((target) => isPathAncestorOrSame(source, target))) {
+    if (protectedHostPaths.some((target) => pathsOverlap(source, target))) {
       throw new Error(
         `Invalid AWF guard-result configuration: custom mount source ${source} exposes a protected host control path`,
       );
@@ -469,7 +610,7 @@ export function assertGuardResultTrustBoundary(
       );
     }
     if (protectedHostPaths.some((target) =>
-      isPathAncestorOrSame(canonicalSource, target))) {
+      pathsOverlap(canonicalSource, target))) {
       throw new Error(
         `Invalid AWF guard-result configuration: custom mount source ${source} exposes a protected host control path`,
       );
@@ -504,6 +645,21 @@ export function validateAnonymousPipeFd(
   const normalizedTarget = Buffer.isBuffer(target) ? target.toString('utf8') : target;
   if (!/^pipe:\[[0-9]+\]$/.test(normalizedTarget)) {
     throw configurationError('named FIFOs and filesystem-backed descriptors are rejected');
+  }
+
+  let fdInfo: string;
+  try {
+    fdInfo = dependencies.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8');
+  } catch {
+    throw configurationError('cannot verify descriptor access mode');
+  }
+  const flagsMatch = fdInfo.match(/^flags:\s*([0-7]+)$/m);
+  if (!flagsMatch) {
+    throw configurationError('descriptor access mode is missing');
+  }
+  const accessMode = Number.parseInt(flagsMatch[1], 8) & 0o3;
+  if (accessMode !== 0o1 && accessMode !== 0o2) {
+    throw configurationError('descriptor is not writable');
   }
 }
 
@@ -643,6 +799,7 @@ async function verifyAwfContainersRemoved(
 const defaultReporterDependencies: ReporterDependencies = {
   now: () => new Date(),
   resolveDockerExecutable: resolveTrustedDockerExecutable,
+  resolveDockerHost: resolveTrustedDockerHost,
   readProxyReflect: readApiProxyReflect,
   verifyContainersRemoved: verifyAwfContainersRemoved,
 };
@@ -697,7 +854,9 @@ function parseTerminalEvent(
     || !UUID_PATTERN.test(value.event_id)
     || !positiveInteger(value.sequence)
     || !safeString(value.kind, 32)
-    || (value.kind !== 'local_guard' && value.kind !== 'upstream_response')
+    || (value.kind !== 'local_guard'
+      && value.kind !== 'local_response'
+      && value.kind !== 'upstream_response')
     || !positiveInteger(value.status_code)
     || value.status_code < 100
     || value.status_code > 599
@@ -726,6 +885,13 @@ function parseTerminalEvent(
   }
   if (!safeString(value.type, 80) || !SAFE_TOKEN_PATTERN.test(value.type)) {
     return undefined;
+  }
+  if (value.kind === 'local_response') {
+    return {
+      ...base,
+      kind: 'local_response',
+      type: value.type,
+    };
   }
 
   const local: LocalGuardEvent = {
@@ -872,6 +1038,20 @@ function parseCapture(
     && lastUpstreamHttp403?.event_id !== lastTerminalEvent.event_id) {
     return { ok: false, reason: 'malformed_proxy_reflect' };
   }
+  const priorEvents = [
+    lastLocalGuard,
+    lastAiCreditsLimit,
+    lastUpstreamHttp403,
+  ].filter((event): event is TerminalEvent => event !== null);
+  if ((priorEvents.length > 0 && lastTerminalEvent === null)
+    || (lastTerminalEvent !== null
+      && priorEvents.some((event) => (
+        event.sequence > lastTerminalEvent.sequence
+        || (event.sequence === lastTerminalEvent.sequence
+          && event.event_id !== lastTerminalEvent.event_id)
+      )))) {
+    return { ok: false, reason: 'malformed_proxy_reflect' };
+  }
 
   const aiCreditsEvent = lastAiCreditsLimit as LocalGuardEvent | null;
   const aiCreditsGuardCount =
@@ -928,6 +1108,7 @@ export class GuardResultReporter {
   private readonly sink: GuardResultSink;
   private readonly dependencies: ReporterDependencies;
   readonly trustedDockerExecutable: string | null;
+  readonly trustedDockerHost: string | null;
   private readonly keepContainers: boolean;
   private capture: CaptureResult | undefined;
   private capturedAt: string | null = null;
@@ -955,6 +1136,9 @@ export class GuardResultReporter {
     this.dependencies = dependencies;
     this.trustedDockerExecutable = this.apiProxyEnabled
       ? dependencies.resolveDockerExecutable(config, environment)
+      : null;
+    this.trustedDockerHost = this.apiProxyEnabled
+      ? dependencies.resolveDockerHost(config, environment)
       : null;
   }
 
@@ -1060,6 +1244,12 @@ export class GuardResultReporter {
         return {
           classification: 'indeterminate',
           reason: 'guard_rejection_without_agent_failure',
+        };
+      }
+      if (terminal?.kind === 'local_response') {
+        return {
+          classification: 'indeterminate',
+          reason: 'local_proxy_response',
         };
       }
       return {

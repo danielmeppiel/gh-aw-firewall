@@ -64,6 +64,7 @@ function createProxyErrorResponder({
   provider,
   requestId,
   startTime,
+  recordLocalProxyResponse,
 }) {
   let finalized = false;
   function finalize(isError, description) {
@@ -88,6 +89,12 @@ function createProxyErrorResponder({
 
   function abort(reason, ...extra) {
     finalize(true, reason);
+    recordLocalProxyResponse({
+      eventType: 'websocket_tunnel_error',
+      requestId,
+      provider,
+      statusCode: 502,
+    });
     if (!socket.destroyed && socket.writable) {
       socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
     }
@@ -107,6 +114,7 @@ function createWebSocketTunnel({
   sanitizeForLog,
   shouldStripHeader,
   trackWebSocketTokenUsage,
+  recordLocalProxyResponse,
   recordUpstreamResponse,
 }) {
   return function openWebSocketTunnel({
@@ -131,6 +139,7 @@ function createWebSocketTunnel({
       provider,
       requestId,
       startTime,
+      recordLocalProxyResponse,
     });
 
     if (!HTTPS_PROXY) {

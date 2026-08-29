@@ -9,6 +9,7 @@
 
 const metrics = require('./metrics');
 const { sanitizeForLog, logRequest } = require('./logging');
+const { recordLocalProxyResponse } = require('./guard-result-state');
 
 /**
  * Handle an upstream/proxy request error: log, decrement gauges, and send
@@ -47,6 +48,12 @@ function handleRequestError(err, {
     request_id: requestId, provider, method: req.method,
     path: sanitizeForLog(req.url), duration_ms: duration,
     error: sanitizeForLog(err.message), upstream_host: targetHost,
+  });
+  recordLocalProxyResponse({
+    eventType: 'request_error',
+    requestId,
+    provider,
+    statusCode,
   });
   if (res.headersSent) {
     if (onHeadersSent) onHeadersSent(err);

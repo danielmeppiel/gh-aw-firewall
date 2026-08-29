@@ -10,6 +10,7 @@ import execa from 'execa';
 import { LogSource } from '../types';
 import { logger } from '../logger';
 import { SQUID_CONTAINER_NAME } from '../constants';
+import { getAwfDockerExecutable, getLocalDockerEnv } from '../docker-host';
 
 /**
  * Discovers all available log sources (running containers and preserved log directories)
@@ -147,7 +148,7 @@ export function selectMostRecent(sources: LogSource[]): LogSource | null {
  */
 async function isContainerRunning(containerName: string): Promise<boolean> {
   try {
-    const { stdout } = await execa('docker', [
+    const { stdout } = await execa(getAwfDockerExecutable(), [
       'ps',
       '--filter',
       // Security: containerName is from internal constant (SQUID_CONTAINER_NAME = 'awf-squid')
@@ -156,7 +157,7 @@ async function isContainerRunning(containerName: string): Promise<boolean> {
       `name=^${containerName}$`,
       '--format',
       '{{.Names}}',
-    ]);
+    ], { env: getLocalDockerEnv() });
     return stdout.trim() === containerName;
   } catch {
     return false;

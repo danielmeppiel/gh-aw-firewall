@@ -79,7 +79,10 @@ const {
   buildModelPolicyError,
 } = require('./guards/model-policy-guard');
 const { enforceGuards } = require('./proxy-guards');
-const { recordUpstreamResponse } = require('./guard-result-state');
+const {
+  recordLocalProxyResponse,
+  recordUpstreamResponse,
+} = require('./guard-result-state');
 
 // ── Optional token tracker (graceful degradation when not bundled) ────────────
 let trackTokenUsage;
@@ -172,6 +175,7 @@ const proxyWebSocket = createProxyWebSocket({
   getModelPolicyBlockState,
   buildModelPolicyError,
   trackWebSocketTokenUsage,
+  recordLocalProxyResponse,
   recordUpstreamResponse,
 });
 
@@ -252,6 +256,12 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
       duration_ms: duration,
       upstream_host: targetHost,
     });
+    recordLocalProxyResponse({
+      eventType: 'invalid_request_url',
+      requestId,
+      provider,
+      statusCode: 400,
+    });
     otel.endSpan(span, 400);
     res.writeHead(400, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Bad Request', message: 'URL must be a relative path' }));
@@ -278,6 +288,18 @@ function proxyRequest(req, res, targetHost, injectHeaders, provider, basePath = 
 
     sendUpstreamRequest(headers, {
       body, targetHost, upstreamPath, req, res, provider, requestId, startTime, span, requestBytes, requestSigner,
+    });
+  }).catch((error) => {
+    otel.endSpanError(span, error, 500);
+    handleRequestError(error, {
+      res,
+      requestId,
+      provider,
+      req,
+      targetHost,
+      startTime,
+      statusCode: 500,
+      clientMessage: 'Request transformation error',
     });
   });
 }

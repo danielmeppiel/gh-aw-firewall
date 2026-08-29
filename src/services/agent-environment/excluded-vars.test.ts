@@ -85,6 +85,25 @@ describe('buildExclusionSet', () => {
       expect(buildExclusionSet(config).has('OPENAI_API_KEY')).toBe(true);
     });
 
+    it('strips Docker routing controls when the host guard-result contract is active', () => {
+      const excluded = buildExclusionSet(makeConfig({
+        guardResultInvocationId: '123e4567-e89b-42d3-a456-426614174000',
+      }));
+      for (const name of [
+        'DOCKER_HOST',
+        'DOCKER_CONTEXT',
+        'DOCKER_CONFIG',
+        'DOCKER_TLS',
+        'DOCKER_TLS_VERIFY',
+        'DOCKER_CERT_PATH',
+        'DOCKER_API_VERSION',
+        'DOCKER_DEFAULT_PLATFORM',
+        'DOCKER_CLI_PLUGIN_EXTRA_DIRS',
+      ]) {
+        expect(excluded.has(name)).toBe(true);
+      }
+    });
+
     it('should exclude OPENAI_KEY', () => {
       expect(buildExclusionSet(config).has('OPENAI_KEY')).toBe(true);
     });

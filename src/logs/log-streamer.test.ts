@@ -79,7 +79,7 @@ describe('log-streamer', () => {
       expect(mockedExeca).toHaveBeenCalledWith(
         'docker',
         ['exec', 'awf-squid', 'cat', '/var/log/squid/access.log'],
-        { reject: false }
+        expect.objectContaining({ reject: false })
       );
 
       // Verify output was written
@@ -106,7 +106,7 @@ describe('log-streamer', () => {
       expect(mockedExeca).toHaveBeenCalledWith(
         'docker',
         ['exec', 'awf-squid', 'tail', '-f', '/var/log/squid/access.log'],
-        { reject: false }
+        expect.objectContaining({ reject: false })
       );
     });
 

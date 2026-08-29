@@ -35,6 +35,7 @@ export interface AwfOptions {
   anthropicApiTarget?: string; // Custom Anthropic API target (--anthropic-api-target)
   maxAiCredits?: number; // AI-credit guard threshold
   captureGuardResult?: boolean; // Capture the internal anonymous-pipe result on fd 3
+  closeGuardResultReader?: boolean; // Close the anonymous-pipe reader before AWF emits
   proxyLogsDir?: string; // Host path used for Squid and API-proxy logs
 }
 
@@ -206,14 +207,21 @@ export class AwfRunner {
         ...process.env,
         ...options.env,
       },
+      ...(options.captureGuardResult ? { stripFinalNewline: false } : {}),
     };
 
     let result: ExecaReturnValue;
     let guardResult: string | undefined;
 
     try {
-      if (options.captureGuardResult) {
-        const wrapper = [
+      if (options.captureGuardResult || options.closeGuardResultReader) {
+        const wrapper = options.closeGuardResultReader ? [
+          'set +e',
+          'AWF_GUARD_RESULT_FD=3 "$@" 3> >(exit 0) 1>&2',
+          'status=$?',
+          'wait',
+          'exit "$status"',
+        ] : [
           'set +e',
           'exec 4>&1',
           'AWF_GUARD_RESULT_FD=3 "$@" 3> >(cat >&4) 1>&2',
@@ -226,7 +234,7 @@ export class AwfRunner {
           ['-c', wrapper, 'awf-guard-result', 'node', this.awfPath, ...args],
           execOptions,
         );
-        guardResult = result.stdout || '';
+        guardResult = options.captureGuardResult ? result.stdout || '' : undefined;
       } else {
         result = await execa('node', [this.awfPath, ...args], execOptions);
       }

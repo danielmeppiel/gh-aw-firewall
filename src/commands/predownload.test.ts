@@ -32,12 +32,12 @@ describe('predownload', () => {
       expect(execa).toHaveBeenCalledWith(
         'docker',
         ['pull', 'ghcr.io/github/gh-aw-firewall/squid:latest'],
-        { stdio: 'inherit' },
+        expect.objectContaining({ stdio: 'inherit' }),
       );
       expect(execa).toHaveBeenCalledWith(
         'docker',
         ['pull', 'ghcr.io/github/gh-aw-firewall/agent:latest'],
-        { stdio: 'inherit' },
+        expect.objectContaining({ stdio: 'inherit' }),
       );
     });
 
@@ -48,7 +48,7 @@ describe('predownload', () => {
       expect(execa).toHaveBeenCalledWith(
         'docker',
         ['pull', 'ghcr.io/github/gh-aw-firewall/api-proxy:latest'],
-        { stdio: 'inherit' },
+        expect.objectContaining({ stdio: 'inherit' }),
       );
     });
 
@@ -59,7 +59,7 @@ describe('predownload', () => {
       expect(execa).toHaveBeenCalledWith(
         'docker',
         ['pull', 'ghcr.io/github/gh-aw-firewall/cli-proxy:latest'],
-        { stdio: 'inherit' },
+        expect.objectContaining({ stdio: 'inherit' }),
       );
     });
 
@@ -106,7 +106,7 @@ describe('predownload', () => {
       expect(execa).toHaveBeenCalledWith(
         'docker',
         ['pull', 'ghcr.io/github/gh-aw-firewall/agent-act:latest'],
-        { stdio: 'inherit' },
+        expect.objectContaining({ stdio: 'inherit' }),
       );
     });
 
@@ -116,7 +116,7 @@ describe('predownload', () => {
       expect(execa).toHaveBeenCalledWith(
         'docker',
         ['pull', 'myregistry.io/myimage:v1.2.3'],
-        { stdio: 'inherit' },
+        expect.objectContaining({ stdio: 'inherit' }),
       );
     });
 

@@ -1,7 +1,10 @@
 'use strict';
 
 const { buildCommonGuardChecks } = require('./guards/common-guard-checks');
-const { recordLocalGuardRejection } = require('./guard-result-state');
+const {
+  recordLocalGuardRejection,
+  recordLocalProxyResponse,
+} = require('./guard-result-state');
 
 /** Maps numeric status codes used by guards to HTTP/1.1 reason phrases. */
 const HTTP_STATUS_LINES = {
@@ -53,6 +56,12 @@ function enforceWebSocketRateLimit({ limiter, metrics, logRequest, socket, reque
     logRequest('warn', 'rate_limited', {
       request_id: requestId, provider, limit_type: rateCheck.limitType,
       limit: rateCheck.limit, retry_after: rateCheck.retryAfter,
+    });
+    recordLocalProxyResponse({
+      eventType: 'websocket_rate_limited',
+      requestId,
+      provider,
+      statusCode: 429,
     });
     socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${rateCheck.retryAfter}\r\nConnection: close\r\n\r\n`);
     socket.destroy();

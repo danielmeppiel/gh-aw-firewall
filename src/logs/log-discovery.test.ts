@@ -51,7 +51,7 @@ describe('log-discovery', () => {
         'name=^awf-squid$',
         '--format',
         '{{.Names}}',
-      ]);
+      ], expect.objectContaining({ env: expect.any(Object) }));
     });
 
     it('should return false when container is not running', async () => {

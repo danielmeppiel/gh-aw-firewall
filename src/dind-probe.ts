@@ -19,7 +19,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import execa from 'execa';
-import { getLocalDockerEnv } from './docker-host';
+import { getAwfDockerExecutable, getLocalDockerEnv } from './docker-host';
 import { logger } from './logger';
 
 /** Candidate prefixes to try when split filesystem is detected */
@@ -119,7 +119,7 @@ type ProbeOutcome = 'visible' | 'not-visible' | 'error';
 async function checkDockerReachable(): Promise<boolean> {
   try {
     const result = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['info', '--format', '{{.ID}}'],
       {
         env: getLocalDockerEnv(),
@@ -146,7 +146,7 @@ async function runProbe(mountSource: string, sentinelName: string): Promise<Prob
     const volumeMount = [mountSource, '/probe:ro'].join(':');
     const targetPath = ['/probe', sentinelName].join('/');
     const result = await execa(
-      'docker',
+      getAwfDockerExecutable(),
       ['run', '--rm', '-v', volumeMount, PROBE_IMAGE, 'test', '-f', targetPath],
       {
         env: getLocalDockerEnv(),
@@ -170,4 +170,3 @@ async function runProbe(mountSource: string, sentinelName: string): Promise<Prob
     return 'error';
   }
 }
-

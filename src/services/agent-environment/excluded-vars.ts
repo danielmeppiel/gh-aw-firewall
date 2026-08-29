@@ -64,6 +64,22 @@ export function buildExclusionSet(config: WrapperConfig): Set<string> {
     excludedEnvVars.add('OPENAI_ENDPOINT_OVERRIDE');
   }
 
+  if (config.guardResultInvocationId) {
+    for (const name of [
+      'DOCKER_HOST',
+      'DOCKER_CONTEXT',
+      'DOCKER_CONFIG',
+      'DOCKER_TLS',
+      'DOCKER_TLS_VERIFY',
+      'DOCKER_CERT_PATH',
+      'DOCKER_API_VERSION',
+      'DOCKER_DEFAULT_PLATFORM',
+      'DOCKER_CLI_PLUGIN_EXTRA_DIRS',
+    ]) {
+      excludedEnvVars.add(name);
+    }
+  }
+
   // A secret-backed OpenAI base URL supplied through
   // `apiProxy.targets.openai.baseUrlEnv` is resolved on the runner and passed to
   // the api-proxy sidecar only; the untrusted agent must never see the variable.

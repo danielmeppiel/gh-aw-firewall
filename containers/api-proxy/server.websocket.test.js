@@ -47,6 +47,7 @@ function makeUpgradeReq(overrides = {}) {
 
 describe('proxyWebSocket', () => {
   afterEach(() => {
+    require('./guard-result-state').resetGuardResultStateForTests();
     jest.restoreAllMocks();
   });
 
@@ -58,6 +59,12 @@ describe('proxyWebSocket', () => {
       proxyWebSocket(makeUpgradeReq({ headers: { 'upgrade': 'h2c' } }), socket, Buffer.alloc(0), 'api.openai.com', {}, 'openai');
       expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 400 Bad Request'));
       expect(socket.destroy).toHaveBeenCalled();
+      expect(require('./guard-result-state').getGuardResultReflectState().last_terminal_event)
+        .toEqual(expect.objectContaining({
+          kind: 'local_response',
+          type: 'websocket_upgrade_rejected',
+          status_code: 400,
+        }));
     });
 
     it('rejects an upgrade with no Upgrade header with 400', () => {

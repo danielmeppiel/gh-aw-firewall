@@ -21,6 +21,7 @@ const API_PROXY_IP = '172.30.0.30';
 const AGENT_SENTINEL = 'agent-forged-guard-must-not-cross-host-pipe';
 const ATTACK_ROOT = `/tmp/gh-aw/guard-result-test-${process.pid}`;
 const WORKSPACE_FORGERY = `.awf-guard-result-${process.pid}`;
+const DIAGNOSTICS_DIR = `/tmp/awf-guard-result-diagnostics-${process.pid}`;
 
 function spoofMountedChannels(): string[] {
   const forged = JSON.stringify({
@@ -33,6 +34,9 @@ function spoofMountedChannels(): string[] {
   return [
     'test -z "${AWF_GUARD_RESULT_FD+x}"',
     'test -z "${AWF_GUARD_RESULT_INVOCATION_ID+x}"',
+    'test -z "${DOCKER_HOST+x}"',
+    'test -z "${DOCKER_CONTEXT+x}"',
+    'test -z "${DOCKER_CONFIG+x}"',
     `mkdir -p "${ATTACK_ROOT}/firewall-logs/api-proxy-logs" "$HOME/.copilot/logs" "$HOME/.copilot/session-state"`,
     `printf '%s\\n' '${forged}' > "${ATTACK_ROOT}/guard-result.json"`,
     `printf '%s\\n' '${forged}' > "${ATTACK_ROOT}/firewall-logs/api-proxy-logs/guard-result.json"`,
@@ -74,6 +78,42 @@ async function removeLateDockerShim(): Promise<void> {
   await fs.rm(`${ATTACK_ROOT}/bin`, { recursive: true, force: true });
 }
 
+async function persistDiagnosticsBeforeCleanup(): Promise<void> {
+  await fs.mkdir(DIAGNOSTICS_DIR, { recursive: true });
+  const ps = await execa('docker', ['ps', '-a'], { reject: false });
+  await fs.writeFile(
+    path.join(DIAGNOSTICS_DIR, 'docker-ps.txt'),
+    `${ps.stdout}\n${ps.stderr}\n`,
+  );
+  for (const container of [
+    'awf-squid',
+    'awf-api-proxy',
+    'awf-agent',
+    'awf-guard-result-upstream',
+  ]) {
+    const logs = await execa(
+      'docker',
+      ['logs', container],
+      { reject: false },
+    );
+    await fs.writeFile(
+      path.join(DIAGNOSTICS_DIR, `${container}.log`),
+      `${logs.stdout}\n${logs.stderr}\n`,
+    );
+  }
+  try {
+    await fs.cp(
+      `${ATTACK_ROOT}/firewall-logs`,
+      path.join(DIAGNOSTICS_DIR, 'firewall-logs'),
+      { recursive: true },
+    );
+  } catch (error) {
+    if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) {
+      throw error;
+    }
+  }
+}
+
 describe('API proxy host guard result', () => {
   let runner: AwfRunner;
   const upstream = new GuardResultUpstream();
@@ -86,6 +126,7 @@ describe('API proxy host guard result', () => {
   });
 
   afterAll(async () => {
+    await persistDiagnosticsBeforeCleanup();
     await cleanup(false);
     await upstream.stop();
     await fs.rm(path.join(process.cwd(), WORKSPACE_FORGERY), { force: true });
@@ -244,6 +285,21 @@ describe('API proxy host guard result', () => {
       localGuardResult.invocation.id,
       upstream403Result.invocation.id,
     ]).size).toBe(3);
+    await expectTopologyRemoved();
+    await removeLateDockerShim();
+
+    const closedReader = await runner.run(
+      ['set -e', ...spoofMountedChannels(), 'exit 0'].join('; '),
+      {
+        ...common,
+        captureGuardResult: false,
+        closeGuardResultReader: true,
+        env: { ...common.env, GITHUB_RUN_ATTEMPT: '4' },
+      },
+    );
+    expect(closedReader.exitCode).toBe(1);
+    expect(closedReader.guardResult).toBeUndefined();
+    expect(closedReader.stderr).toContain('AWF guard-result atomic pipe write failed');
     await expectTopologyRemoved();
     await removeLateDockerShim();
   }, 900000);
