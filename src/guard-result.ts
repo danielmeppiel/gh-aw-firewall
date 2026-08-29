@@ -305,11 +305,17 @@ export type GuardResultDockerHost =
   | { kind: 'unix'; value: string; socketPath: string }
   | { kind: 'tcp'; value: string; hostname: 'localhost' | '127.0.0.1'; port: number };
 
+function containsAsciiControl(value: string, includeSpace: boolean): boolean {
+  return [...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code < (includeSpace ? 33 : 32) || code === 127;
+  });
+}
+
 export function parseGuardResultDockerHost(value: string): GuardResultDockerHost {
-  // eslint-disable-next-line no-control-regex
   if (!value
     || value.startsWith('-')
-    || /[\u0000-\u0020\u007f]/.test(value)
+    || containsAsciiControl(value, true)
     || value.includes('%')
     || value.includes('\\')
     || value.includes('?')
@@ -1054,11 +1060,10 @@ function parseTimestamp(value: unknown): { text: string; time: number } | null {
 }
 
 function safeString(value: unknown, maxLength: number): value is string {
-  // eslint-disable-next-line no-control-regex
   return typeof value === 'string'
     && value.length > 0
     && value.length <= maxLength
-    && !/[\u0000-\u001f\u007f]/.test(value);
+    && !containsAsciiControl(value, false);
 }
 
 function nullableSafeToken(value: unknown, maxLength: number): value is string | null {

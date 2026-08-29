@@ -62,10 +62,11 @@ jobs:
 
       - name: Run real lifecycle regression
         run: |
+          set -o pipefail
           npm run test:integration -- \
             --runInBand \
             --testPathPatterns="api-proxy-guard-result" \
-            --verbose
+            --verbose 2>&1 | tee /tmp/guard-result-jest.log
         env:
           JEST_TIMEOUT: 900000
 
@@ -76,6 +77,10 @@ jobs:
           docker logs awf-squid 2>&1 || true
           docker logs awf-api-proxy 2>&1 || true
           docker logs awf-agent 2>&1 || true
+          if [ -f /tmp/guard-result-jest.log ]; then
+            failure=$(tail -120 /tmp/guard-result-jest.log | tr '\n' ' ' | cut -c1-4000)
+            echo "::error title=Strict topology regression failed::$failure"
+          fi
           find "$GITHUB_WORKSPACE/.guard-result-diagnostics" -maxdepth 6 -type f \
             -print -exec sed -n '1,240p' {} \; 2>/dev/null || true
           find /tmp -maxdepth 2 -type d -name 'awf-*' -print 2>/dev/null || true
